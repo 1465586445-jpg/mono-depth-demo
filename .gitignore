@@ -10,3 +10,4 @@ videos/
 *.pt
 *.onnx
 *.engine
+tests/output/
