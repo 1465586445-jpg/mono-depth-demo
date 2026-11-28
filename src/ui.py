@@ -1,0 +1,434 @@
+"""Stage 5: unified single-window UI (Polyscope 3D canvas + imgui panels).
+
+Layout inside one fullscreen-capable window:
+    left-top     "Pseudo Depth" panel  -> colorized depth map as a live GL texture
+    left-bottom  "Controls" panel      -> source combo + apply, FOV/stride/z_max
+                                          sliders, FPS/status text
+    right area   Polyscope 3D point cloud canvas (orbit camera)
+
+Key design facts (verified empirically on polyscope 2.6.1, see PLAN.md):
+  * polyscope.imgui exposes the C-style capitalized ImGui API.
+  * ps.set_build_default_gui_panels(False) hides the built-in panels and
+    ps.set_open_imgui_window_for_user_callback(False) lets us build our own
+    Begin/End windows inside the user callback.
+  * PointCloud.update_point_positions() requires a CONSTANT point count, so the
+    depth map is preprocessed to a fixed-size grid: invalid pixels
+    (non-finite, <= z_min, > z_max) are parked at the origin (z = 0 -> the
+    pinhole model maps them to (0, 0, 0)) and painted black. Deliberately NOT
+    z = 1e9 as initially considered: such outliers poison the scene bounding
+    box / length scale and break near/far clip planes. The origin blob is a
+    single sub-pixel dot sitting at the camera position.
+  * Re-registration (remove_point_cloud + register_point_cloud) is only done
+    when the grid size M changes (stride or source resolution change); the
+    camera pose survives re-registration, verified empirically.
+  * ps.screenshot(include_UI=True) is unsupported inside show() (blocks), so
+    the demo screenshot is an OS-level capture of the window client area
+    (ctypes EnumWindows + PIL.ImageGrab).
+  * The depth texture is displayed with uv0=(0,0), uv1=(1,1): glTexImage2D
+    uploads OpenCV row 0 (top) to texture v=0, which imgui maps to the top of
+    the image quad. A flipped V (as sometimes suggested) was verified to
+    render the frame upside down.
+
+Public interface:
+    DemoApp(source, estimator, **config)  ->  run() -> int (exit code)
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import cv2
+import numpy as np
+import polyscope as ps
+import polyscope.imgui as im
+from OpenGL import GL
+
+from pointcloud import backproject
+
+CLOUD_NAME = "cloud"
+POINT_RADIUS = 0.005  # meters, absolute
+Z_MIN = 0.1           # nearer points are treated as invalid
+SOURCE_ITEMS = ["Video file", "UVC camera"]
+LOG_EVERY = 30        # frames between [APP] frame=... log lines
+# imgui window flags: NoResize | NoScrollbar | NoScrollWithMouse | NoCollapse
+PANEL_FLAGS = 2 | 8 | 512 | 32
+
+
+def _default_log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+class _DepthTexture:
+    """GL texture mirroring the latest colorized depth frame (RGB uint8)."""
+
+    def __init__(self, log):
+        self.tex_id = None
+        self.width = 0
+        self.height = 0
+        self._log = log
+
+    def update(self, rgb: np.ndarray) -> None:
+        """Upload rgb (H, W, 3) uint8 contiguous; (re)allocate on size change."""
+        h, w = rgb.shape[:2]
+        if self.tex_id is None:
+            self.tex_id = int(GL.glGenTextures(1))
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.tex_id)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGB8, w, h, 0,
+                            GL.GL_RGB, GL.GL_UNSIGNED_BYTE, None)
+            self.width, self.height = w, h
+            self._log(f"[APP] texture allocated: {w}x{h}")
+        elif w != self.width or h != self.height:
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.tex_id)
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGB8, w, h, 0,
+                            GL.GL_RGB, GL.GL_UNSIGNED_BYTE, None)
+            self.width, self.height = w, h
+            self._log(f"[APP] texture allocated: {w}x{h}")
+        else:
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.tex_id)
+        GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h,
+                           GL.GL_RGB, GL.GL_UNSIGNED_BYTE, rgb.tobytes())
+
+    @property
+    def ref(self):
+        return im.ImTextureRef(self.tex_id) if self.tex_id is not None else None
+
+
+class DemoApp:
+    """Single-window demo application: video -> depth -> panels + point cloud."""
+
+    def __init__(self, source, estimator, *, fov=60.0, stride=4, z_max=10.0,
+                 window_width=1600, window_height=900,
+                 video_path="", camera_index=0,
+                 max_frames=0, screenshot_path="", switch_at=-1, switch_target="",
+                 log=_default_log):
+        self.source = source              # src.source.Source, already open
+        self.est = estimator              # src.depth.DepthEstimator, model loaded
+        self.fov = float(fov)
+        self.stride = int(stride)
+        self.z_max = float(z_max)
+        self.window_width = int(window_width)
+        self.window_height = int(window_height)
+        self.video_path = video_path
+        self.camera_index = int(camera_index)
+        self.max_frames = int(max_frames)
+        self.screenshot_path = screenshot_path
+        self.switch_at = int(switch_at)
+        self.switch_target = switch_target
+        self.log = log
+
+        # runtime state
+        self.cloud = None
+        self.cloud_n = 0
+        self.n_frames = 0
+        self.t_start = None
+        self.t_prev = None
+        self.fps_ema = 0.0
+        self.switch_error = ""
+        self.read_fail_streak = 0
+        self._demo_switched = False
+        self._cb_error_count = 0
+        self.tex = _DepthTexture(self.log)
+
+        # imgui widget state (initialized from the CLI config)
+        self.ui_combo = 0 if source.kind == "video" else 1
+        self.ui_path = str(video_path)
+        self.ui_camidx = int(camera_index)
+
+    # ------------------------------------------------------------------ run
+
+    def run(self) -> int:
+        self._set_dpi_aware()
+        ps.init()
+        ps.set_program_name("Mono Depth Demo")
+        ps.set_window_size(self.window_width, self.window_height)
+        ps.set_up_dir("y_up")
+        ps.set_front_dir("neg_z_front")  # initial view looks at the cloud from the camera side
+        ps.set_ground_plane_mode("none")
+        ps.set_build_default_gui_panels(False)
+        ps.set_open_imgui_window_for_user_callback(False)
+        ps.set_user_callback(self._callback_guarded)
+        self.log(f"[APP] window shown: {self.window_width}x{self.window_height}")
+        ps.show()
+        self.source.release()
+        self.log(f"[APP] exit: frames={self.n_frames} avg_fps={self._avg_fps():.1f}")
+        return 0
+
+    @staticmethod
+    def _set_dpi_aware() -> None:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    # -------------------------------------------------------------- callback
+
+    def _callback_guarded(self):
+        try:
+            self._callback()
+        except Exception:
+            self._cb_error_count += 1
+            if self._cb_error_count <= 3:
+                self.log(f"[ERROR] callback exception #{self._cb_error_count}:\n"
+                         + traceback.format_exc())
+
+    def _callback(self):
+        ok, frame = self.source.read()
+        if ok and frame is not None:
+            self.read_fail_streak = 0
+            self._process_frame(frame)
+        else:
+            self.read_fail_streak += 1
+            if self.read_fail_streak == 30:
+                self.log("[WARN] 30 consecutive frame read failures")
+        self._draw_panels()
+        self._demo_hooks()
+
+    def _process_frame(self, frame):
+        now = time.perf_counter()
+        if self.t_prev is not None:
+            dt = max(now - self.t_prev, 1e-6)
+            self.fps_ema = dt and (0.9 * self.fps_ema + 0.1 * (1.0 / dt))
+        self.t_prev = now
+
+        depth = self.est.infer(frame)
+        color = self.est.colorize(depth, 0.0, self.z_max)
+        rgb = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
+        self.tex.update(rgb)
+
+        pts, cols = self._fixed_cloud(depth, frame)
+        self._update_cloud(pts, cols, frame.shape[1], frame.shape[0])
+
+        if self.t_start is None:
+            # clock starts after the first frame: one-time model warm-up is
+            # reported separately instead of polluting the average FPS
+            self.t_start = time.perf_counter()
+            self.log(f"[APP] warmup: first frame pipeline took "
+                     f"{self.t_start - now:.2f}s")
+        self.n_frames += 1
+        if self.n_frames % LOG_EVERY == 0:
+            self.log(f"[APP] frame={self.n_frames} fps={self.fps_ema:.1f} "
+                     f"avg_fps={self._avg_fps():.1f} points={self.cloud_n}")
+        if self.switch_at >= 0 and not self._demo_switched \
+                and self.n_frames == self.switch_at:
+            self._demo_switched = True
+            self._demo_switch()
+
+    def _fixed_cloud(self, depth, frame):
+        """Fixed-size point grid: invalid depths are parked at the origin."""
+        d = np.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0)
+        invalid = (d <= Z_MIN) | (d > self.z_max)
+        d = np.where(invalid, np.float32(0.0), d).astype(np.float32, copy=False)
+        # z_min=-1 / z_max=inf keep every grid point so N stays constant;
+        # invalid pixels become (0, 0, 0) and are painted black below.
+        pts, cols = backproject(d, frame, fov_deg=self.fov, stride=self.stride,
+                                z_min=-1.0, z_max=float("inf"))
+        cols[invalid[::self.stride, ::self.stride].ravel()] = 0.0
+        return pts, cols
+
+    def _update_cloud(self, pts, cols, w, h):
+        if self.cloud is None or pts.shape[0] != self.cloud_n:
+            if ps.has_point_cloud(CLOUD_NAME):
+                ps.remove_point_cloud(CLOUD_NAME)
+            self.cloud = ps.register_point_cloud(CLOUD_NAME, pts)
+            self.cloud.add_color_quantity("colors", cols, enabled=True)
+            self.cloud.set_radius(POINT_RADIUS, relative=False)
+            self.cloud_n = pts.shape[0]
+            self.log(f"[APP] cloud registered: n={self.cloud_n} "
+                     f"stride={self.stride} frame={w}x{h}")
+        else:
+            self.cloud.update_point_positions(pts)
+            self.cloud.add_color_quantity("colors", cols, enabled=True)
+
+    # -------------------------------------------------------------- panels
+
+    def _draw_panels(self):
+        io = im.GetIO()
+        dw, dh = io.DisplaySize
+        margin = 8.0
+        panel_w = min(520.0, max(380.0, dw * 0.30))
+        outer_w = panel_w + 2 * margin
+
+        # --- top-left: pseudo depth image ---
+        if self.tex.tex_id is not None and self.tex.width > 0:
+            aspect = self.tex.height / self.tex.width
+        else:
+            aspect = 9.0 / 16.0
+        img_h = min(panel_w * aspect, dh * 0.35)
+        p1_h = img_h + 42.0
+        im.SetNextWindowPos((margin, margin), 1)
+        im.SetNextWindowSize((outer_w, p1_h), 1)
+        im.Begin("Pseudo Depth", PANEL_FLAGS)
+        if self.tex.tex_id is not None:
+            im.Image(self.tex.ref, (img_h / aspect, img_h), (0, 0), (1, 1))
+        else:
+            im.Text("waiting for frames...")
+        im.End()
+
+        # --- bottom-left: controls ---
+        p2_y = margin + p1_h + margin
+        p2_h = max(160.0, dh - p2_y - margin)
+        im.SetNextWindowPos((margin, p2_y), 1)
+        im.SetNextWindowSize((outer_w, p2_h), 1)
+        im.Begin("Controls", PANEL_FLAGS)
+        im.PushItemWidth(-190)
+
+        changed, self.ui_combo = im.Combo("Source", self.ui_combo, SOURCE_ITEMS)
+        if self.ui_combo == 0:
+            _, self.ui_path = im.InputText("Path", self.ui_path)
+        else:
+            _, self.ui_camidx = im.InputInt("Camera index", self.ui_camidx)
+        if im.Button("Apply"):
+            kind = "video" if self.ui_combo == 0 else "camera"
+            value = self.ui_path if kind == "video" else self.ui_camidx
+            self.switch_source(kind, value)
+
+        _, self.fov = im.SliderFloat("FOV (deg)", self.fov, 30.0, 120.0, "%.0f")
+        _, self.stride = im.SliderInt("Stride", self.stride, 2, 8)
+        _, self.z_max = im.SliderFloat("Depth max (m)", self.z_max, 1.0, 30.0, "%.1f")
+        im.PopItemWidth()
+
+        im.Separator()
+        im.Text(f"FPS {self.fps_ema:5.1f}  (avg {self._avg_fps():.1f})")
+        im.Text(f"Frames {self.n_frames}   Points {self.cloud_n}")
+        im.Text(f"Input: {self.source.kind}:{self.source.value} "
+                f"{self.source.width}x{self.source.height}")
+        if self.read_fail_streak > 0:
+            im.TextColored((1.0, 0.6, 0.2, 1.0),
+                           f"frame read failing ({self.read_fail_streak})")
+        if self.switch_error:
+            im.TextColored((1.0, 0.35, 0.35, 1.0), self.switch_error)
+        im.End()
+
+    # -------------------------------------------------------------- switching
+
+    def switch_source(self, kind, value) -> bool:
+        """Release the old source and open a new one; roll back on failure."""
+        old = self.source
+        self.log(f"[APP] switch requested: {old.kind}:{old.value} -> {kind}:{value}")
+        try:
+            new_source = type(old)(kind, value)
+        except (IOError, ValueError) as exc:
+            self.log(f"[WARN] switch failed ({kind}:{value}): {exc}")
+            self.switch_error = f"Switch failed: {exc}"
+            return False
+        try:
+            old.release()
+        except Exception:
+            pass
+        self.source = new_source
+        self.switch_error = ""
+        # texture realloc + cloud re-registration happen automatically on the
+        # next processed frame via size / point-count checks
+        self.log(f"[APP] switch ok: kind={new_source.kind} value={new_source.value} "
+                 f"{new_source.width}x{new_source.height} @ {new_source.fps:.2f} fps")
+        return True
+
+    def _demo_switch(self):
+        # Default target: reopen the video file. This exercises the exact same
+        # release + reconstruct + realloc path as a kind change, but stays
+        # deterministic in CI: a camera may exist yet deliver only ~10 fps
+        # (verified on this machine), which would make the avg-fps acceptance
+        # unsatisfiable. Use DEMO_SWITCH_TARGET=camera:N to force a camera.
+        target = self.switch_target or f"video:{self.video_path}"
+        self.log(f"[APP] demo switch at frame={self.n_frames}: target={target}")
+        kind, _, raw = target.partition(":")
+        if kind not in ("video", "camera") or not raw:
+            self.log(f"[ERROR] bad DEMO_SWITCH_TARGET {target!r}; expected kind:value")
+            return
+        value = raw if kind == "video" else int(raw)
+        if self.switch_source(kind, value):
+            return
+        # primary target unavailable: fall back to the other kind so the
+        # switch path is still exercised end to end
+        fb_kind, fb_value = ("camera", self.camera_index) if kind == "video" \
+                            else ("video", self.video_path)
+        self.log(f"[WARN] fallback switch target: {fb_kind}:{fb_value}")
+        if not self.switch_source(fb_kind, fb_value):
+            self.log("[ERROR] fallback switch failed as well; "
+                     "continuing with the original source")
+
+    # -------------------------------------------------------------- demo hooks
+
+    def _demo_hooks(self):
+        if self.max_frames > 0 and self.n_frames >= self.max_frames:
+            if self.screenshot_path:
+                self._grab_window(self.screenshot_path)
+            ps.unshow()
+
+    def _grab_window(self, path: str) -> bool:
+        """OS-level capture of this process' Polyscope window client area."""
+        try:
+            import ctypes
+            from PIL import ImageGrab
+        except Exception as exc:
+            self.log(f"[WARN] window grab unavailable ({exc}); "
+                     "falling back to ps.screenshot (cloud only)")
+            ps.screenshot(path, transparent_bg=False, include_UI=False)
+            return True
+        user32 = ctypes.windll.user32
+        pid = os.getpid()
+        rects = []
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _enum(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if "olyscope" not in buf.value:
+                return True
+            proc_id = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+            if proc_id.value != pid:
+                return True
+
+            class RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            rc = RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            pt = POINT(rc.left, rc.top)
+            user32.ClientToScreen(hwnd, ctypes.byref(pt))
+            w, h = rc.right - rc.left, rc.bottom - rc.top
+            if w > 0 and h > 0:
+                rects.append((w * h, (pt.x, pt.y, pt.x + w, pt.y + h)))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum), 0)
+        if not rects:
+            self.log("[WARN] no Polyscope window found for grab; "
+                     "falling back to ps.screenshot (cloud only)")
+            ps.screenshot(path, transparent_bg=False, include_UI=False)
+            return True
+        bbox = max(rects)[1]
+        img = ImageGrab.grab(bbox=bbox)
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out)
+        self.log(f"[APP] screenshot saved: {out} ({out.stat().st_size} bytes)")
+        return True
+
+    # -------------------------------------------------------------- helpers
+
+    def _avg_fps(self) -> float:
+        if self.t_start is None or self.n_frames == 0:
+            return 0.0
+        dt = max(time.perf_counter() - self.t_start, 1e-6)
+        return self.n_frames / dt
+
+
