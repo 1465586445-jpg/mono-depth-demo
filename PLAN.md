@@ -114,3 +114,13 @@ Stage 2 与 Stage 3 互不依赖，可两个会话并行；其余严格串行。
 - 数据源下拉可在“录制视频/UVC 摄像头”间运行时切换
 - 720p 输入下整体 ≥25fps
 - README 步骤可复现
+
+---
+
+## 附录：Stage 5 实测修正（2026-11-28，已验证，替代第 1 节对应条目）
+
+1. 无效点不可放 z=1e9：会污染场景包围盒 → lengthScale → 裁剪面，导致真实点云不可见。正确做法：无效点驻留原点 (0,0,0) 并涂黑（z=0 在针孔模型下自然坍缩到原点），对包围盒影响可忽略。
+2. update_point_positions 确认要求固定 N（polyscope 抛 size validation 异常），必须固定网格预处理。
+3. imgui.Image 的 UV 不可翻转：glTexImage2D 把 OpenCV 第 0 行传到 v=0，正确用法是 uv0=(0,0), uv1=(1,1)；用 (0,1)/(1,0) 会上下颠倒。
+4. ps.screenshot(include_UI=True) 在 show() 内会阻塞（官方不支持）。含 UI 的窗口截图改用 ctypes EnumWindows（按 PID 过滤）+ GetClientRect + PIL ImageGrab。
+5. 本机 UVC 摄像头 DirectShow 恒定 10.0 fps（CAP_PROP_FPS=30 无效，硬件/驱动限制）；自动化验收的运行时切换默认用重开视频文件路径（同一 release+重建代码路径），摄像头切换功能正常但帧率受硬件所限。
