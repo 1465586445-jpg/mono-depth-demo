@@ -327,34 +327,41 @@ class DemoApp:
         io = im.GetIO()
         dw, dh = io.DisplaySize
         margin = 8.0
-        # left column: ~25% of the window width, capped at 400 px (@1600)
-        panel_w = min(400.0, max(280.0, dw * 0.25))
-        outer_w = panel_w + 2 * margin
+        # left column: exactly 1/3 of the window width; Pseudo Depth and
+        # Controls each occupy half of the full window height (user layout)
+        outer_w = dw / 3.0
+        panel_h = (dh - 3.0 * margin) / 2.0
 
         # --- top-left: pseudo depth image ---
         if self.tex.tex_id is not None and self.tex.width > 0:
             aspect = self.tex.height / self.tex.width
         else:
             aspect = 9.0 / 16.0
-        # the image fills the panel content width; the content region is the
-        # window width minus 2x WindowPadding (~8 px each side), so the window
-        # is sized from that estimate and the image drawn at the real content
-        # width queried below (no gray side borders)
-        p1_h = (outer_w - 16.0) * aspect + 42.0
         im.SetNextWindowPos((margin, margin), 1)
-        im.SetNextWindowSize((outer_w, p1_h), 1)
+        im.SetNextWindowSize((outer_w, panel_h), 1)
         im.Begin("Pseudo Depth", PANEL_FLAGS)
         if self.tex.tex_id is not None:
-            content_w, _ = im.GetContentRegionAvail()
-            img_w = max(16.0, float(content_w))
-            im.Image(self.tex.ref, (img_w, img_w * aspect), (0, 0), (1, 1))
+            # fit the image inside the half-height panel: contain + centered
+            content_w, content_h = im.GetContentRegionAvail()
+            content_w = max(16.0, float(content_w))
+            content_h = max(16.0, float(content_h))
+            img_w = content_w
+            img_h = img_w * aspect
+            if img_h > content_h:
+                img_h = content_h
+                img_w = img_h / aspect
+            pad_x = (content_w - img_w) / 2.0
+            pad_y = (content_h - img_h) / 2.0
+            cur_x, cur_y = im.GetCursorPos()
+            im.SetCursorPos((cur_x + pad_x, cur_y + pad_y))
+            im.Image(self.tex.ref, (img_w, img_h), (0, 0), (1, 1))
         else:
             im.Text("waiting for frames...")
         im.End()
 
         # --- bottom-left: controls ---
-        p2_y = margin + p1_h + margin
-        p2_h = max(160.0, dh - p2_y - margin)
+        p2_y = margin + panel_h + margin
+        p2_h = panel_h
         im.SetNextWindowPos((margin, p2_y), 1)
         im.SetNextWindowSize((outer_w, p2_h), 1)
         im.Begin("Controls", PANEL_FLAGS)
