@@ -65,6 +65,28 @@ Stage 8 revisions (file picker + playback controls + finish hook):
     DEMO_RESUME_AT are callback-tick thresholds (ticks advance even while
     paused, unlike n_frames) that pause, seek and resume deterministically.
 
+Stage 9 revisions (modern Chinese UI + larger fonts):
+  * Fonts: a prepare-fonts callback registered BEFORE ps.init() loads
+    Microsoft YaHei (msyh.ttc, fallback simhei.ttf) at 21 px and returns it
+    as both the regular and the mono font. polyscope 2.6.1's callback
+    contract is f(ImFontAtlas) -> (regular, mono) -- verified empirically
+    (web docs describing a 3-tuple with the atlas first target a different
+    version and raise "bad cast" from the nanobind trampoline). ImGui
+    1.92.6 rasterizes CJK glyphs on demand, so no glyph ranges are needed
+    (this binding exposes none anyway).
+  * Style: the configure-style callback (also pre-init) starts from
+    StyleColorsDark and applies a modern dark blue-gray palette with a blue
+    accent (#3b82f6), 8/6/6/8 px rounding and roomier padding/spacing.
+    Polyscope invokes it once per imgui context (several times during
+    init), so it is written to be idempotent.
+  * UI text is Chinese with stable English widget IDs ("label##Name"); all
+    [APP] log lines stay English because the tests parse them.
+  * The Controls panel allows vertical scrolling (NoScrollbar /
+    NoScrollWithMouse dropped): at 21 px the content exceeds the
+    half-height panel, and clipped widgets are not acceptable. The depth
+    panel keeps PANEL_FLAGS unchanged (the image is contain-fitted and can
+    never overflow).
+
 Public interface:
     DemoApp(source, estimator, **config)  ->  run() -> int (exit code)
 """
@@ -88,9 +110,18 @@ from pointcloud import backproject
 CLOUD_NAME = "cloud"
 POINT_RADIUS = 0.0015  # meters, absolute (small RViz-like points)
 Z_MIN = 0.1            # nearer points are treated as invalid
-SOURCE_ITEMS = ["Video file", "UVC camera"]
+SOURCE_ITEMS = ["视频文件", "摄像头"]  # combo labels (UI only; logs stay EN)
 LOG_EVERY = 30         # frames between [APP] frame=... log lines
-BACKGROUND_COLOR = (0.11, 0.11, 0.12)  # dark gray, RViz-like
+BACKGROUND_COLOR = (0.028, 0.032, 0.042)  # near-black blue-gray viewport
+                      # (linear; polyscope gamma-lifts it to ~0.19 on screen)
+
+# --- Stage 9: Chinese UI font + modern dark theme ---
+UI_FONT_CANDIDATES = (r"C:\Windows\Fonts\msyh.ttc",   # Microsoft YaHei
+                      r"C:\Windows\Fonts\simhei.ttf")  # SimHei fallback
+UI_FONT_SIZE = 21.0    # px, body text (comfortably readable at 1080p)
+ACCENT = (0.231, 0.510, 0.965, 1.00)         # #3b82f6
+ACCENT_HOVER = (0.380, 0.608, 1.000, 1.00)   # lighter blue for hover
+ACCENT_ACTIVE = (0.173, 0.420, 0.850, 1.00)  # darker blue for press
 INITIAL_CAM_POS = (1.2, 0.65, -0.9)    # oblique initial view ...
 INITIAL_CAM_TARGET = (0.0, 0.0, 1.5)   # ... looking into the +z cloud volume
 # imgui window flags: NoResize | NoScrollbar | NoScrollWithMouse | NoCollapse.
@@ -100,10 +131,93 @@ PANEL_FLAGS = (im.ImGuiWindowFlags_NoResize
                | im.ImGuiWindowFlags_NoScrollbar
                | im.ImGuiWindowFlags_NoScrollWithMouse
                | im.ImGuiWindowFlags_NoCollapse)
+# Controls panel: same chrome but scrollable -- at 21 px the controls are
+# taller than the half-height panel, and clipped widgets are not acceptable.
+CONTROLS_PANEL_FLAGS = (im.ImGuiWindowFlags_NoResize
+                        | im.ImGuiWindowFlags_NoCollapse)
 
 
 def _default_log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def _prepare_imgui_fonts(atlas, log=_default_log):
+    """Polyscope prepare-fonts callback: f(ImFontAtlas) -> (regular, mono).
+
+    Loads the first available Chinese-capable font at UI_FONT_SIZE and uses
+    it for both the regular and mono roles. ImGui 1.92 rasterizes CJK
+    glyphs on demand, so no glyph ranges are needed (this binding exposes
+    none anyway). Verified on polyscope 2.6.1: the callback receives the
+    shared atlas and must return exactly TWO fonts; a 3-tuple (as shown in
+    older web docs) raises "bad cast" from the nanobind trampoline.
+    """
+    for path in UI_FONT_CANDIDATES:
+        if not Path(path).is_file():
+            continue
+        font = atlas.AddFontFromFileTTF(path, UI_FONT_SIZE)
+        if font is not None:
+            log(f"[APP] UI font: {path} @ {UI_FONT_SIZE:.0f}px")
+            return (font, font)
+    log("[WARN] no Chinese font found; falling back to the imgui default font")
+    font = atlas.AddFontDefault()
+    return (font, font)
+
+
+def _configure_imgui_style() -> None:
+    """Modern dark blue-gray theme with a blue accent (#3b82f6).
+
+    Registered BEFORE ps.init(); polyscope invokes it once per imgui
+    context (several times during init), so it must be idempotent -- it
+    always starts from StyleColorsDark and re-applies the same overrides.
+    """
+    im.StyleColorsDark()
+    st = im.GetStyle()
+    st.WindowRounding = 8.0
+    st.FrameRounding = 6.0
+    st.GrabRounding = 6.0
+    st.ScrollbarRounding = 8.0
+    st.PopupRounding = 6.0
+    st.WindowPadding = (12.0, 12.0)
+    st.FramePadding = (10.0, 6.0)
+    st.ItemSpacing = (10.0, 10.0)
+    st.ItemInnerSpacing = (8.0, 6.0)
+    st.ScrollbarSize = 16.0
+    st.GrabMinSize = 14.0
+    c = st.Colors
+    c[im.ImGuiCol_Text] = (0.902, 0.914, 0.941, 1.00)      # #e6e9f0
+    c[im.ImGuiCol_TextDisabled] = (0.478, 0.506, 0.580, 1.00)
+    c[im.ImGuiCol_WindowBg] = (0.110, 0.122, 0.149, 0.98)  # #1c1f26
+    c[im.ImGuiCol_ChildBg] = (0.110, 0.122, 0.149, 0.00)
+    c[im.ImGuiCol_PopupBg] = (0.110, 0.122, 0.149, 0.98)
+    c[im.ImGuiCol_Border] = (0.231, 0.259, 0.322, 0.60)
+    c[im.ImGuiCol_FrameBg] = (0.149, 0.169, 0.212, 1.00)   # #262b36
+    c[im.ImGuiCol_FrameBgHovered] = (0.180, 0.204, 0.259, 1.00)
+    c[im.ImGuiCol_FrameBgActive] = (0.208, 0.235, 0.302, 1.00)
+    c[im.ImGuiCol_TitleBg] = (0.086, 0.094, 0.122, 1.00)
+    c[im.ImGuiCol_TitleBgActive] = (0.137, 0.157, 0.220, 1.00)
+    c[im.ImGuiCol_TitleBgCollapsed] = (0.086, 0.094, 0.122, 1.00)
+    c[im.ImGuiCol_MenuBarBg] = (0.110, 0.122, 0.149, 1.00)
+    c[im.ImGuiCol_ScrollbarBg] = (0.086, 0.094, 0.122, 0.60)
+    c[im.ImGuiCol_ScrollbarGrab] = (0.271, 0.302, 0.380, 1.00)
+    c[im.ImGuiCol_ScrollbarGrabHovered] = (0.337, 0.373, 0.467, 1.00)
+    c[im.ImGuiCol_ScrollbarGrabActive] = (0.408, 0.451, 0.557, 1.00)
+    c[im.ImGuiCol_CheckMark] = (0.376, 0.647, 0.980, 1.00)  # #60a5fa
+    c[im.ImGuiCol_SliderGrab] = ACCENT
+    c[im.ImGuiCol_SliderGrabActive] = ACCENT_HOVER
+    c[im.ImGuiCol_Button] = (0.188, 0.216, 0.278, 1.00)
+    c[im.ImGuiCol_ButtonHovered] = (0.231, 0.271, 0.353, 1.00)
+    c[im.ImGuiCol_ButtonActive] = (0.271, 0.322, 0.427, 1.00)
+    c[im.ImGuiCol_Header] = (0.180, 0.204, 0.259, 1.00)
+    c[im.ImGuiCol_HeaderHovered] = (0.231, 0.271, 0.353, 1.00)
+    c[im.ImGuiCol_HeaderActive] = (0.271, 0.322, 0.427, 1.00)
+    c[im.ImGuiCol_Separator] = (0.271, 0.302, 0.380, 0.80)
+    c[im.ImGuiCol_SeparatorHovered] = ACCENT
+    c[im.ImGuiCol_SeparatorActive] = ACCENT
+    c[im.ImGuiCol_ResizeGrip] = (0.231, 0.510, 0.965, 0.20)
+    c[im.ImGuiCol_ResizeGripHovered] = (0.231, 0.510, 0.965, 0.55)
+    c[im.ImGuiCol_ResizeGripActive] = (0.231, 0.510, 0.965, 0.80)
+    c[im.ImGuiCol_TextSelectedBg] = (0.231, 0.510, 0.965, 0.35)
+    c[im.ImGuiCol_NavCursor] = ACCENT
 
 
 class _DepthTexture:
@@ -204,9 +318,13 @@ class DemoApp:
 
     def run(self) -> int:
         self._set_dpi_aware()
-        # dark imgui theme (panels incl. title bars): registered before init
-        # so it overrides polyscope's own style configuration during init
-        ps.set_configure_imgui_style_callback(im.StyleColorsDark)
+        # Stage 9: Chinese font + modern theme. Both callbacks must be
+        # registered BEFORE ps.init(): the fonts callback replaces
+        # polyscope's default Lato/Cousine pair (contract: f(atlas) ->
+        # (regular, mono)); the style callback overrides polyscope's style.
+        ps.set_prepare_imgui_fonts_callback(
+            lambda atlas: _prepare_imgui_fonts(atlas, self.log))
+        ps.set_configure_imgui_style_callback(_configure_imgui_style)
         ps.init()
         ps.set_program_name("Mono Depth Demo")
         ps.set_window_size(self.window_width, self.window_height)
@@ -216,7 +334,6 @@ class DemoApp:
         ps.set_build_default_gui_panels(False)
         ps.set_open_imgui_window_for_user_callback(False)
         ps.set_background_color(BACKGROUND_COLOR)
-        im.StyleColorsDark()  # belt and braces: the callback above is the real one
         ps.set_user_callback(self._callback_guarded)
         # oblique initial view: off to the side and above, looking into the
         # +z cloud volume instead of head-on from the camera position
@@ -370,8 +487,8 @@ class DemoApp:
         io = im.GetIO()
         dw, dh = io.DisplaySize
         margin = 8.0
-        # left column: exactly 1/3 of the window width; Pseudo Depth and
-        # Controls each occupy half of the full window height (user layout)
+        # left column: exactly 1/3 of the window width; the two panels each
+        # occupy half of the full window height (user layout)
         outer_w = dw / 3.0
         panel_h = (dh - 3.0 * margin) / 2.0
 
@@ -382,7 +499,7 @@ class DemoApp:
             aspect = 9.0 / 16.0
         im.SetNextWindowPos((margin, margin), 1)
         im.SetNextWindowSize((outer_w, panel_h), 1)
-        im.Begin("Pseudo Depth", PANEL_FLAGS)
+        im.Begin("伪彩深度图##PseudoDepth", PANEL_FLAGS)
         if self.tex.tex_id is not None:
             # fit the image inside the half-height panel: contain + centered
             content_w, content_h = im.GetContentRegionAvail()
@@ -399,45 +516,51 @@ class DemoApp:
             im.SetCursorPos((cur_x + pad_x, cur_y + pad_y))
             im.Image(self.tex.ref, (img_w, img_h), (0, 0), (1, 1))
         else:
-            im.Text("waiting for frames...")
+            im.Text("等待视频帧…")
         im.End()
 
-        # --- bottom-left: controls ---
+        # --- bottom-left: controls (scrollable at this font size) ---
         p2_y = margin + panel_h + margin
         p2_h = panel_h
         im.SetNextWindowPos((margin, p2_y), 1)
         im.SetNextWindowSize((outer_w, p2_h), 1)
-        im.Begin("Controls", PANEL_FLAGS)
+        im.Begin("参数调整##Controls", CONTROLS_PANEL_FLAGS)
         im.PushItemWidth(-190)
 
-        changed, self.ui_combo = im.Combo("Source", self.ui_combo, SOURCE_ITEMS)
+        # ==== 数据源 ====
+        im.SeparatorText("数据源")
+        changed, self.ui_combo = im.Combo("类型##Source", self.ui_combo,
+                                          SOURCE_ITEMS)
         if self.ui_combo == 0:
-            _, self.ui_path = im.InputText("Path", self.ui_path)
+            _, self.ui_path = im.InputText("路径##Path", self.ui_path)
         else:
-            _, self.ui_camidx = im.InputInt("Camera index", self.ui_camidx)
-        if im.Button("Apply"):
+            _, self.ui_camidx = im.InputInt("摄像头索引##CamIdx", self.ui_camidx)
+        # primary action highlighted with the accent color
+        im.PushStyleColor(im.ImGuiCol_Button, ACCENT)
+        im.PushStyleColor(im.ImGuiCol_ButtonHovered, ACCENT_HOVER)
+        im.PushStyleColor(im.ImGuiCol_ButtonActive, ACCENT_ACTIVE)
+        apply_clicked = im.Button("应用##Apply")
+        im.PopStyleColor(3)
+        if apply_clicked:
             kind = "video" if self.ui_combo == 0 else "camera"
             value = self.ui_path if kind == "video" else self.ui_camidx
             self.switch_source(kind, value)
         if self.ui_combo == 0:
             im.SameLine()
-            if im.Button("Browse..."):
+            if im.Button("浏览…##Browse"):
                 self._browse_video()
 
-        _, self.fov = im.SliderFloat("FOV (deg)", self.fov, 30.0, 120.0, "%.0f")
-        _, self.stride = im.SliderInt("Stride", self.stride, 2, 8)
-        _, self.z_max = im.SliderFloat("Depth max (m)", self.z_max, 1.0, 30.0, "%.1f")
-        _, self.auto_range = im.Checkbox("Auto range", self.auto_range)
-
-        # --- playback controls ---
-        # Play/Pause works for both kinds; seek slider + Loop are video-only
-        # (live camera streams cannot seek and never finish).
+        # ==== 播放控制 ====
+        # 播放/暂停 works for both kinds; the seek slider + 循环 are
+        # video-only (live camera streams cannot seek and never finish).
+        im.SeparatorText("播放控制")
         finished = self.source.is_file and self.source.is_finished
-        if im.Button("Play" if (self.paused or finished) else "Pause"):
+        play_label = "播放" if (self.paused or finished) else "暂停"
+        if im.Button(f"{play_label}##PlayPause", (150.0, 44.0)):
             self._toggle_play(finished)
         if self.source.is_file:
             im.SameLine()
-            loop_changed, self.loop = im.Checkbox("Loop", self.loop)
+            loop_changed, self.loop = im.Checkbox("循环##Loop", self.loop)
             if loop_changed:
                 self.source.loop = self.loop
                 self.log(f"[APP] loop={'on' if self.loop else 'off'}")
@@ -447,6 +570,7 @@ class DemoApp:
                     # no drag in progress: the slider follows playback
                     # (done BEFORE the widget so the drawn value is current)
                     self.ui_seek = self.source.position
+                im.SetNextItemWidth(-235)
                 changed, value = im.SliderInt("##progress", self.ui_seek,
                                               0, total - 1)
                 self._seek_active = im.IsItemActive()
@@ -457,24 +581,34 @@ class DemoApp:
                 im.SameLine()
                 im.Text(self._position_text(total))
             else:
-                im.Text("frame count unavailable")
+                im.Text("总帧数不可用")
+
+        # ==== 显示参数 ====
+        im.SeparatorText("显示参数")
+        _, self.fov = im.SliderFloat("视场角 FOV(°)##FOV", self.fov,
+                                     30.0, 120.0, "%.0f")
+        _, self.stride = im.SliderInt("采样间隔##Stride", self.stride, 2, 8)
+        _, self.z_max = im.SliderFloat("最大深度 (m)##DepthMax", self.z_max,
+                                       1.0, 30.0, "%.1f")
+        _, self.auto_range = im.Checkbox("自动量程##AutoRange", self.auto_range)
         im.PopItemWidth()
 
-        im.Separator()
+        # ==== 状态 ====
+        im.SeparatorText("状态")
         if self.paused:
-            im.TextColored((1.0, 0.8, 0.25, 1.0), "Paused")
+            im.TextColored((1.0, 0.8, 0.25, 1.0), "已暂停")
         elif self.source.is_file and self.source.is_finished:
-            im.TextColored((0.45, 0.9, 0.45, 1.0), "Finished")
+            im.TextColored((0.45, 0.9, 0.45, 1.0), "播放完毕")
         else:
-            im.Text(f"FPS {self.fps_ema:5.1f}  (avg {self._avg_fps():.1f})")
-        im.Text(f"Frames {self.n_frames}   Points {self.cloud_n}")
-        im.Text(f"Input: {self.source.kind}:{self.source.value} "
+            im.Text(f"帧率 {self.fps_ema:5.1f}（平均 {self._avg_fps():.1f}）")
+        im.Text(f"帧数 {self.n_frames}   点数 {self.cloud_n}")
+        im.Text(f"输入：{self.source.kind}:{self.source.value} "
                 f"{self.source.width}x{self.source.height}")
-        range_mode = "auto 2/98%" if self.auto_range else "fixed"
-        im.Text(f"Color range: {self.vmin_eff:.2f}-{self.vmax_eff:.2f} m ({range_mode})")
+        range_mode = "自动 2/98%" if self.auto_range else "固定"
+        im.Text(f"色域范围 {self.vmin_eff:.2f}-{self.vmax_eff:.2f} m（{range_mode}）")
         if self.read_fail_streak > 0:
             im.TextColored((1.0, 0.6, 0.2, 1.0),
-                           f"frame read failing ({self.read_fail_streak})")
+                           f"帧读取失败（连续 {self.read_fail_streak} 次）")
         if self.switch_error:
             im.TextColored((1.0, 0.35, 0.35, 1.0), self.switch_error)
         im.End()
@@ -514,13 +648,13 @@ class DemoApp:
             from filepicker import browse_video_file
         except Exception as exc:
             self.log(f"[WARN] file picker unavailable: {exc}")
-            self.switch_error = f"File picker unavailable: {exc}"
+            self.switch_error = f"文件选择器不可用：{exc}"
             return
         # Modal on this thread: the nested message loop of the dialog keeps
         # the window repainting; we touch no GL state while it is open.
         picked = browse_video_file(initial_dir=self._browse_initial_dir(),
                                    owner_hwnd=self._polyscope_hwnd(),
-                                   title="Select video file", log=self.log)
+                                   title="选择视频文件", log=self.log)
         if not picked:
             self.log("[APP] browse canceled; source unchanged")
             return
@@ -554,7 +688,7 @@ class DemoApp:
             new_source = type(old)(kind, value)
         except (IOError, ValueError) as exc:
             self.log(f"[WARN] switch failed ({kind}:{value}): {exc}")
-            self.switch_error = f"Switch failed: {exc}"
+            self.switch_error = f"切换失败：{exc}"
             return False
         try:
             old.release()

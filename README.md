@@ -12,6 +12,7 @@
 - **双数据源**：本地视频文件（播完自动循环）/ UVC 摄像头（DirectShow），运行时下拉切换，失败自动回退并显示错误；`Browse...` 按钮弹 Windows 原生文件选择框选视频
 - **播放控制**：暂停/继续（视频与摄像头通用）、视频进度条拖动 seek、`cur/total` 帧号与时间码显示、Loop 开关（关掉后播完进入 Finished，按 Play 从头重播）
 - **实时彩色点云**：深度 + RGB 针孔反投影，stride 网格采样，固定点数原位更新；鼠标拖动旋转、滚轮缩放
+- **现代中文界面（Stage 9）**：微软雅黑 21px 大字号（黑体兜底）、深色现代主题（#1c1f26 面板 + #3b82f6 强调色）、8px 圆角与宽松间距、数据源/播放控制/显示参数/状态分组、加大播放按钮、主操作按钮高亮
 - **性能**：RTX 5080 Laptop 上 640×480 视频源稳态约 48 FPS（推理 imgsz=768、FP16）
 
 ## 环境要求
@@ -170,6 +171,7 @@ while True:
 | `tests/test_playback.py` | Stage 8 源级：seek(75) 后位置/内容校验、loop=False 读完 150 帧后 is_finished + 回调恰好一次、seek(0) 复位重播、loop=True 行为不变、摄像头无 seek | `.venv\Scripts\python.exe tests\test_playback.py` |
 | `tests/test_playback_app.py` | Stage 8 应用级：DEMO_PAUSE_AT/SEEK_AT/RESUME_AT 钩子模拟暂停（帧数冻结）与 seek（帧号跳变 100→75）、Controls 截图（Browse/播放控制/进度条可见） | `.venv\Scripts\python.exe tests\test_playback_app.py` |
 | `tests/test_filepicker.py` | Stage 8 文件选择框静态测试：OPENFILENAMEW 结构字段、过滤器串、Flags（不弹真实对话框） | `.venv\Scripts\python.exe tests\test_filepicker.py` |
+| `tests/test_stage9_ui.py` | Stage 9 界面验收：中文字体加载（微软雅黑 21px）、中文面板标题静态检查、200 帧运行 + 现代化 UI 窗口截图（tests/output/stage9_ui.png） | `.venv\Scripts\python.exe tests\test_stage9_ui.py` |
 
 测试产物（伪彩 PNG、点云截图 / PLY、窗口截图）写入 `tests/output/`（已被 gitignore）。
 
@@ -196,6 +198,7 @@ E:\23G-Omin&EiA
 │   ├── test_playback.py    # Stage 8 播放控制源级验收
 │   ├── test_playback_app.py# Stage 8 播放控制应用级验收
 │   ├── test_filepicker.py  # Stage 8 文件选择框静态验收
+│   ├── test_stage9_ui.py   # Stage 9 现代中文界面验收
 │   ├── assets/             # 测试图片（bus.jpg）
 │   └── output/             # 测试产物（gitignore）
 ├── models/                 # yolo26m-depth.pt（首次运行自动下载；gitignore）
