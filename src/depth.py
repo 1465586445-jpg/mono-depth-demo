@@ -78,23 +78,41 @@ class DepthEstimator:
         return depth
 
     @staticmethod
-    def colorize(depth: np.ndarray, vmin: float = 0.0, vmax: float = 10.0) -> np.ndarray:
+    def colorize(depth: np.ndarray, vmin: float = 0.0, vmax: float = 10.0,
+                 cmap: str = "inferno", near_warm: bool = False) -> np.ndarray:
         """Fixed-range metric colorization -> (H, W, 3) BGR uint8.
 
         Fixed vmin/vmax keeps the color->distance mapping stable across frames.
-        Invalid pixels (depth <= 0) are rendered black. Falls back to a plain
-        cv2.applyColorMap implementation if ultralytics' helper is unusable.
-        """
-        try:
-            from ultralytics.utils.plotting import colorize_depth
+        Invalid pixels (depth <= 0) are rendered black.
 
-            return colorize_depth(depth, vmin=vmin, vmax=vmax, cmap="inferno", mode="metric")
-        except Exception:
-            d = np.asarray(depth, dtype=np.float32)
-            valid = d > 0
-            rng = max(vmax - vmin, 1e-6)
-            dn = np.clip((d - vmin) / rng, 0.0, 1.0)
-            idx = (dn * 255).astype(np.uint8)
-            color = cv2.applyColorMap(idx, cv2.COLORMAP_INFERNO)  # BGR
-            color[~valid] = 0
-            return color
+        cmap="inferno" (near_warm=False) reproduces the historical behavior via
+        ultralytics' helper, with a plain cv2 fallback. cmap="jet"/"turbo"
+        maps through the corresponding cv2 colormap; pass near_warm=True to
+        invert the direction so NEAR depths render warm (red/orange) and FAR
+        depths cold (blue/green) -- the RViz convention. cv2's JET/TURBO ramps
+        run low->blue / high->red, hence the inversion.
+        """
+        if cmap == "inferno" and not near_warm:
+            try:
+                from ultralytics.utils.plotting import colorize_depth
+
+                return colorize_depth(depth, vmin=vmin, vmax=vmax, cmap="inferno", mode="metric")
+            except Exception:
+                cmap_int = cv2.COLORMAP_INFERNO  # fall through to the plain cv2 path
+        else:
+            try:
+                cmap_int = {"jet": cv2.COLORMAP_JET, "turbo": cv2.COLORMAP_TURBO,
+                            "inferno": cv2.COLORMAP_INFERNO}[cmap]
+            except KeyError:
+                raise ValueError(f"unsupported cmap {cmap!r}: "
+                                 "use 'inferno', 'jet' or 'turbo'") from None
+        d = np.asarray(depth, dtype=np.float32)
+        valid = d > 0
+        rng = max(vmax - vmin, 1e-6)
+        dn = np.clip((d - vmin) / rng, 0.0, 1.0)
+        if near_warm:
+            dn = 1.0 - dn  # near -> high index -> warm (JET/TURBO run blue->red)
+        idx = (dn * 255).astype(np.uint8)
+        color = cv2.applyColorMap(idx, cmap_int)  # BGR
+        color[~valid] = 0
+        return color

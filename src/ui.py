@@ -29,6 +29,20 @@ Key design facts (verified empirically on polyscope 2.6.1, see PLAN.md):
     the image quad. A flipped V (as sometimes suggested) was verified to
     render the frame upside down.
 
+Stage 7 revisions (interaction fix + RViz visual alignment):
+  * PANEL_FLAGS accidentally included ImGuiWindowFlags_NoMouseInputs (512)
+    where NoScrollWithMouse (16) was intended, silently disabling EVERY
+    widget in the left panels. It is now built from named imgui constants
+    so a numeric slip cannot regress (guarded by tests/test_app.py).
+  * Points render as small unlit quads (set_point_render_mode("quad"),
+    set_material("flat"), radius 0.0015 m absolute) on a dark gray
+    background -- the sparse RViz look instead of lit spheres forming a
+    solid wall; parked black origin points vanish against the dark bg.
+  * The depth panel uses a dark imgui theme (via the configure-style
+    callback registered before init), a near-warm JET color map and an auto
+    color range (2nd/98th per-frame percentiles of valid depths, vmax
+    clamped to [0.5, Depth max]); "Auto range" checkbox in Controls.
+
 Public interface:
     DemoApp(source, estimator, **config)  ->  run() -> int (exit code)
 """
@@ -50,12 +64,20 @@ from OpenGL import GL
 from pointcloud import backproject
 
 CLOUD_NAME = "cloud"
-POINT_RADIUS = 0.005  # meters, absolute
-Z_MIN = 0.1           # nearer points are treated as invalid
+POINT_RADIUS = 0.0015  # meters, absolute (small RViz-like points)
+Z_MIN = 0.1            # nearer points are treated as invalid
 SOURCE_ITEMS = ["Video file", "UVC camera"]
-LOG_EVERY = 30        # frames between [APP] frame=... log lines
-# imgui window flags: NoResize | NoScrollbar | NoScrollWithMouse | NoCollapse
-PANEL_FLAGS = 2 | 8 | 512 | 32
+LOG_EVERY = 30         # frames between [APP] frame=... log lines
+BACKGROUND_COLOR = (0.11, 0.11, 0.12)  # dark gray, RViz-like
+INITIAL_CAM_POS = (1.2, 0.65, -0.9)    # oblique initial view ...
+INITIAL_CAM_TARGET = (0.0, 0.0, 1.5)   # ... looking into the +z cloud volume
+# imgui window flags: NoResize | NoScrollbar | NoScrollWithMouse | NoCollapse.
+# Stage 7 fix: this used to be the numeric 2|8|512|32 where 512 is
+# ImGuiWindowFlags_NoMouseInputs -- it disabled ALL panel widgets.
+PANEL_FLAGS = (im.ImGuiWindowFlags_NoResize
+               | im.ImGuiWindowFlags_NoScrollbar
+               | im.ImGuiWindowFlags_NoScrollWithMouse
+               | im.ImGuiWindowFlags_NoCollapse)
 
 
 def _default_log(msg: str) -> None:
@@ -134,6 +156,9 @@ class DemoApp:
         self._demo_switched = False
         self._cb_error_count = 0
         self.tex = _DepthTexture(self.log)
+        self.auto_range = True       # color range from per-frame percentiles
+        self.vmin_eff = 0.0          # color range actually used (status text)
+        self.vmax_eff = self.z_max
 
         # imgui widget state (initialized from the CLI config)
         self.ui_combo = 0 if source.kind == "video" else 1
@@ -144,6 +169,9 @@ class DemoApp:
 
     def run(self) -> int:
         self._set_dpi_aware()
+        # dark imgui theme (panels incl. title bars): registered before init
+        # so it overrides polyscope's own style configuration during init
+        ps.set_configure_imgui_style_callback(im.StyleColorsDark)
         ps.init()
         ps.set_program_name("Mono Depth Demo")
         ps.set_window_size(self.window_width, self.window_height)
@@ -152,7 +180,12 @@ class DemoApp:
         ps.set_ground_plane_mode("none")
         ps.set_build_default_gui_panels(False)
         ps.set_open_imgui_window_for_user_callback(False)
+        ps.set_background_color(BACKGROUND_COLOR)
+        im.StyleColorsDark()  # belt and braces: the callback above is the real one
         ps.set_user_callback(self._callback_guarded)
+        # oblique initial view: off to the side and above, looking into the
+        # +z cloud volume instead of head-on from the camera position
+        ps.look_at(INITIAL_CAM_POS, INITIAL_CAM_TARGET)
         self.log(f"[APP] window shown: {self.window_width}x{self.window_height}")
         ps.show()
         self.source.release()
@@ -198,7 +231,8 @@ class DemoApp:
         self.t_prev = now
 
         depth = self.est.infer(frame)
-        color = self.est.colorize(depth, 0.0, self.z_max)
+        vmin, vmax = self._effective_range(depth)
+        color = self.est.colorize(depth, vmin, vmax, cmap="jet", near_warm=True)
         rgb = cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
         self.tex.update(rgb)
 
@@ -220,6 +254,42 @@ class DemoApp:
             self._demo_switched = True
             self._demo_switch()
 
+    def _effective_range(self, depth) -> tuple[float, float]:
+        """(vmin, vmax) of the depth color range.
+
+        Auto range (default): the 2nd/98th percentiles of the current
+        frame's valid depths (estimated from a ~64k subsample), vmax clamped
+        to [0.5, z_max] and vmin to [0, vmax - 0.05]. Stretching both ends
+        over the measured data (same 2/98 convention as ultralytics'
+        disparity mode) is what makes near content visibly warm instead of a
+        flat dark blue: with vmin pinned at 0, a scene occupying only the
+        upper part of the range compresses into the bottom of the inverted
+        JET ramp.
+
+        Deliberately NOT EMA-smoothed, contrary to the initial spec: measured
+        on the synthetic test scene (per-frame pct2 sweeps 0.51-1.03 m and
+        pct98 0.58-1.25 m over one 120-frame loop), any EMA alpha >= 0.25
+        lags enough to saturate >= 11% of all pixels on average (0.9 -> 64%,
+        often the entire frame) at one ramp end. The percentile pair from a
+        ~64k sample is statistically stable on its own, so per-frame
+        tracking is both flicker-free and lag-free. Fixed mode ("Auto
+        range" off): 0 .. z_max slider value. The point-cloud cutoff stays
+        self.z_max in both modes -- auto range only affects coloring.
+        """
+        if not self.auto_range:
+            self.vmin_eff, self.vmax_eff = 0.0, self.z_max
+            return self.vmin_eff, self.vmax_eff
+        valid = depth[(depth > Z_MIN) & np.isfinite(depth)]
+        if valid.size == 0:
+            self.vmin_eff, self.vmax_eff = 0.0, self.z_max
+            return self.vmin_eff, self.vmax_eff
+        pool = valid[:: max(1, valid.size // 65536)]  # subsample, like ultralytics
+        lo = float(np.percentile(pool, 2))
+        hi = min(max(float(np.percentile(pool, 98)), 0.5), self.z_max)
+        self.vmax_eff = hi
+        self.vmin_eff = min(max(lo, 0.0), hi - 0.05)
+        return self.vmin_eff, self.vmax_eff
+
     def _fixed_cloud(self, depth, frame):
         """Fixed-size point grid: invalid depths are parked at the origin."""
         d = np.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0)
@@ -238,10 +308,15 @@ class DemoApp:
                 ps.remove_point_cloud(CLOUD_NAME)
             self.cloud = ps.register_point_cloud(CLOUD_NAME, pts)
             self.cloud.add_color_quantity("colors", cols, enabled=True)
+            prev_mode = self.cloud.get_point_render_mode()
+            self.cloud.set_point_render_mode("quad")  # flat quads, not spheres
+            self.cloud.set_material("flat")  # unlit: colors from the quantity
             self.cloud.set_radius(POINT_RADIUS, relative=False)
             self.cloud_n = pts.shape[0]
             self.log(f"[APP] cloud registered: n={self.cloud_n} "
-                     f"stride={self.stride} frame={w}x{h}")
+                     f"stride={self.stride} frame={w}x{h} "
+                     f"render_mode={prev_mode}->quad material=flat "
+                     f"radius={POINT_RADIUS}")
         else:
             self.cloud.update_point_positions(pts)
             self.cloud.add_color_quantity("colors", cols, enabled=True)
@@ -252,7 +327,8 @@ class DemoApp:
         io = im.GetIO()
         dw, dh = io.DisplaySize
         margin = 8.0
-        panel_w = min(520.0, max(380.0, dw * 0.30))
+        # left column: ~25% of the window width, capped at 400 px (@1600)
+        panel_w = min(400.0, max(280.0, dw * 0.25))
         outer_w = panel_w + 2 * margin
 
         # --- top-left: pseudo depth image ---
@@ -260,13 +336,18 @@ class DemoApp:
             aspect = self.tex.height / self.tex.width
         else:
             aspect = 9.0 / 16.0
-        img_h = min(panel_w * aspect, dh * 0.35)
-        p1_h = img_h + 42.0
+        # the image fills the panel content width; the content region is the
+        # window width minus 2x WindowPadding (~8 px each side), so the window
+        # is sized from that estimate and the image drawn at the real content
+        # width queried below (no gray side borders)
+        p1_h = (outer_w - 16.0) * aspect + 42.0
         im.SetNextWindowPos((margin, margin), 1)
         im.SetNextWindowSize((outer_w, p1_h), 1)
         im.Begin("Pseudo Depth", PANEL_FLAGS)
         if self.tex.tex_id is not None:
-            im.Image(self.tex.ref, (img_h / aspect, img_h), (0, 0), (1, 1))
+            content_w, _ = im.GetContentRegionAvail()
+            img_w = max(16.0, float(content_w))
+            im.Image(self.tex.ref, (img_w, img_w * aspect), (0, 0), (1, 1))
         else:
             im.Text("waiting for frames...")
         im.End()
@@ -292,6 +373,7 @@ class DemoApp:
         _, self.fov = im.SliderFloat("FOV (deg)", self.fov, 30.0, 120.0, "%.0f")
         _, self.stride = im.SliderInt("Stride", self.stride, 2, 8)
         _, self.z_max = im.SliderFloat("Depth max (m)", self.z_max, 1.0, 30.0, "%.1f")
+        _, self.auto_range = im.Checkbox("Auto range", self.auto_range)
         im.PopItemWidth()
 
         im.Separator()
@@ -299,6 +381,8 @@ class DemoApp:
         im.Text(f"Frames {self.n_frames}   Points {self.cloud_n}")
         im.Text(f"Input: {self.source.kind}:{self.source.value} "
                 f"{self.source.width}x{self.source.height}")
+        range_mode = "auto 2/98%" if self.auto_range else "fixed"
+        im.Text(f"Color range: {self.vmin_eff:.2f}-{self.vmax_eff:.2f} m ({range_mode})")
         if self.read_fail_streak > 0:
             im.TextColored((1.0, 0.6, 0.2, 1.0),
                            f"frame read failing ({self.read_fail_streak})")

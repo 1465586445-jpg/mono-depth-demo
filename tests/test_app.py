@@ -4,6 +4,9 @@ Run from repo root:
     .venv\\Scripts\\python tests/test_app.py
 
 Checks (single subprocess run of main.py, all assertions on captured output):
+  0. Static (always runs, even without the video): PANEL_FLAGS in src/ui.py
+     must not contain the imgui NoMouseInputs bit -- Stage 7 regression
+     guard for the dead Controls panel.
   1. Skip-with-PASS if videos/test_synthetic.mp4 is missing.
   2. Launch main.py with DEMO_MAX_FRAMES=300, DEMO_SCREENSHOT pointing at
      tests/output/stage5_window.png (stale copy deleted first) and
@@ -122,6 +125,35 @@ def check_switch_flow(output: str) -> tuple[bool, str]:
                 f"(expect some N>{DEMO_SWITCH_AT})")
 
 
+def check_panel_flags() -> tuple[bool, str]:
+    """src/ui.py PANEL_FLAGS must not include ImGuiWindowFlags_NoMouseInputs (512).
+
+    Stage 7 regression guard: that bit silently disabled every widget in the
+    left panels. The assignment is located textually, comments stripped and
+    continuation lines joined; a numeric expression is evaluated and its 512
+    bit checked, a named-constant expression passes unless it literally
+    mentions NoMouseInputs.
+    """
+    src = (REPO_ROOT / "src" / "ui.py").read_text(encoding="utf-8")
+    m = re.search(r"^PANEL_FLAGS\s*=", src, flags=re.MULTILINE)
+    if not m:
+        return False, "PANEL_FLAGS assignment not found in src/ui.py"
+    lines = src[m.start():].splitlines()
+    stmt = lines[0].split("#")[0]
+    i = 1
+    while stmt.count("(") > stmt.count(")") and i < len(lines):
+        stmt += lines[i].split("#")[0]
+        i += 1
+    if "NoMouseInputs" in stmt:
+        return False, f"NoMouseInputs present in assignment: {stmt.strip()}"
+    body = stmt.split("=", 1)[1].strip()
+    if re.fullmatch(r"[0-9xXa-fA-F|()\s]+", body):
+        value = int(eval(body, {"__builtins__": {}}, {}))
+        ok = (value & 512) == 0
+        return ok, f"PANEL_FLAGS = {value:#x}; NoMouseInputs bit (512) clear = {ok}"
+    return True, f"named-constant flags, no NoMouseInputs: {body}"
+
+
 def check_no_traceback(output: str) -> tuple[bool, str]:
     bad = "Traceback (most recent call last)" in output
     return not bad, "no Python traceback in child output" if not bad else "Python traceback found in child output"
@@ -130,12 +162,21 @@ def check_no_traceback(output: str) -> tuple[bool, str]:
 def main() -> int:
     print("=== Stage 5 acceptance: Polyscope single-window demo app ===")
 
+    try:
+        ok, detail = check_panel_flags()
+    except Exception as exc:
+        ok, detail = False, f"{type(exc).__name__}: {exc}"
+    record("PANEL_FLAGS has no NoMouseInputs bit (static)", ok, detail)
+
     if not VIDEO_PATH.exists():
         print(f"[INFO] SKIP: test video not found: {VIDEO_PATH}")
-        print("[INFO] Stage 5 checks skipped -> PASS (nothing to verify on this machine)")
+        print("[INFO] runtime checks skipped (test video not present)")
+        passed = sum(1 for _, ok, _ in results if ok)
+        total = len(results)
         print("=" * 40)
-        print("SUMMARY: 0/0 checks passed -> PASS")
-        return 0
+        print(f"SUMMARY: {passed}/{total} checks passed -> "
+              f"{'PASS' if passed == total else 'FAIL'}")
+        return 0 if passed == total else 1
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     if SCREENSHOT_PATH.exists():
