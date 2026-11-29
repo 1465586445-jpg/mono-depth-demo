@@ -43,6 +43,28 @@ Stage 7 revisions (interaction fix + RViz visual alignment):
     color range (2nd/98th per-frame percentiles of valid depths, vmax
     clamped to [0.5, Depth max]); "Auto range" checkbox in Controls.
 
+Stage 8 revisions (file picker + playback controls + finish hook):
+  * "Browse..." next to Apply opens a native comdlg32.GetOpenFileNameW picker
+    (src/filepicker.py, ctypes; modal on this thread -- the dialog runs a
+    nested message loop so the window keeps repainting and the GL context is
+    untouched). A picked path is written into the Path field and applied via
+    the normal switch_source() path; cancel changes nothing.
+  * Play/Pause button freezes the pipeline (source.read() skipped, last
+    depth/cloud frame retained, panels keep refreshing; the FPS line shows
+    "Paused"). t_prev is reset on resume so the FPS EMA does not dip once.
+  * Video sources get a seek slider (0 .. frame_count-1). While the slider
+    is the active imgui item the user's drag owns the value (scrubbing via
+    source.seek on every change); otherwise it tracks source.position.
+    A "cur / total (mm:ss / mm:ss)" caption follows the slider.
+  * "Loop" checkbox mirrors source.loop. With loop off, EOF raises
+    source.is_finished; the UI then stops reading (finished is a normal end
+    state, deliberately NOT counted into read_fail_streak), shows
+    "Finished", and the Play button replays via seek(0).
+  * Camera sources only get Play/Pause (live streams cannot seek/loop).
+  * Demo hooks (tests): DEMO_PAUSE_AT / DEMO_SEEK_AT / DEMO_SEEK_TO /
+    DEMO_RESUME_AT are callback-tick thresholds (ticks advance even while
+    paused, unlike n_frames) that pause, seek and resume deterministically.
+
 Public interface:
     DemoApp(source, estimator, **config)  ->  run() -> int (exit code)
 """
@@ -128,6 +150,7 @@ class DemoApp:
                  window_width=1600, window_height=900,
                  video_path="", camera_index=0,
                  max_frames=0, screenshot_path="", switch_at=-1, switch_target="",
+                 pause_at=-1, seek_at=-1, seek_to=0, resume_at=-1,
                  log=_default_log):
         self.source = source              # src.source.Source, already open
         self.est = estimator              # src.depth.DepthEstimator, model loaded
@@ -142,6 +165,10 @@ class DemoApp:
         self.screenshot_path = screenshot_path
         self.switch_at = int(switch_at)
         self.switch_target = switch_target
+        self.pause_at = int(pause_at)
+        self.seek_at = int(seek_at)
+        self.seek_to = int(seek_to)
+        self.resume_at = int(resume_at)
         self.log = log
 
         # runtime state
@@ -153,7 +180,15 @@ class DemoApp:
         self.fps_ema = 0.0
         self.switch_error = ""
         self.read_fail_streak = 0
+        self.paused = False       # Play/Pause toggle (video and camera)
+        self.loop = True          # Loop checkbox state, applied to sources
+        self.ui_seek = 0          # progress slider value (owned by drags)
+        self._seek_active = False  # slider drag in progress (last callback)
+        self.ticks = 0            # callback invocations; grows while paused
         self._demo_switched = False
+        self._demo_pause_done = False
+        self._demo_seek_done = False
+        self._demo_resume_done = False
         self._cb_error_count = 0
         self.tex = _DepthTexture(self.log)
         self.auto_range = True       # color range from per-frame percentiles
@@ -212,14 +247,19 @@ class DemoApp:
                          + traceback.format_exc())
 
     def _callback(self):
-        ok, frame = self.source.read()
-        if ok and frame is not None:
-            self.read_fail_streak = 0
-            self._process_frame(frame)
-        else:
-            self.read_fail_streak += 1
-            if self.read_fail_streak == 30:
-                self.log("[WARN] 30 consecutive frame read failures")
+        self.ticks += 1
+        # A finished (non-looping) video is a NORMAL end state: stop reading
+        # and never count it into read_fail_streak -- it is not a failure.
+        finished = self.source.is_file and self.source.is_finished
+        if not self.paused and not finished:
+            ok, frame = self.source.read()
+            if ok and frame is not None:
+                self.read_fail_streak = 0
+                self._process_frame(frame)
+            else:
+                self.read_fail_streak += 1
+                if self.read_fail_streak == 30:
+                    self.log("[WARN] 30 consecutive frame read failures")
         self._draw_panels()
         self._demo_hooks()
 
@@ -247,8 +287,11 @@ class DemoApp:
                      f"{self.t_start - now:.2f}s")
         self.n_frames += 1
         if self.n_frames % LOG_EVERY == 0:
+            pos_info = (f" pos={self.source.position}"
+                        if self.source.is_file else "")
             self.log(f"[APP] frame={self.n_frames} fps={self.fps_ema:.1f} "
-                     f"avg_fps={self._avg_fps():.1f} points={self.cloud_n}")
+                     f"avg_fps={self._avg_fps():.1f} points={self.cloud_n}"
+                     f"{pos_info}")
         if self.switch_at >= 0 and not self._demo_switched \
                 and self.n_frames == self.switch_at:
             self._demo_switched = True
@@ -376,15 +419,54 @@ class DemoApp:
             kind = "video" if self.ui_combo == 0 else "camera"
             value = self.ui_path if kind == "video" else self.ui_camidx
             self.switch_source(kind, value)
+        if self.ui_combo == 0:
+            im.SameLine()
+            if im.Button("Browse..."):
+                self._browse_video()
 
         _, self.fov = im.SliderFloat("FOV (deg)", self.fov, 30.0, 120.0, "%.0f")
         _, self.stride = im.SliderInt("Stride", self.stride, 2, 8)
         _, self.z_max = im.SliderFloat("Depth max (m)", self.z_max, 1.0, 30.0, "%.1f")
         _, self.auto_range = im.Checkbox("Auto range", self.auto_range)
+
+        # --- playback controls ---
+        # Play/Pause works for both kinds; seek slider + Loop are video-only
+        # (live camera streams cannot seek and never finish).
+        finished = self.source.is_file and self.source.is_finished
+        if im.Button("Play" if (self.paused or finished) else "Pause"):
+            self._toggle_play(finished)
+        if self.source.is_file:
+            im.SameLine()
+            loop_changed, self.loop = im.Checkbox("Loop", self.loop)
+            if loop_changed:
+                self.source.loop = self.loop
+                self.log(f"[APP] loop={'on' if self.loop else 'off'}")
+            total = self.source.frame_count
+            if total > 0:
+                if not self._seek_active:
+                    # no drag in progress: the slider follows playback
+                    # (done BEFORE the widget so the drawn value is current)
+                    self.ui_seek = self.source.position
+                changed, value = im.SliderInt("##progress", self.ui_seek,
+                                              0, total - 1)
+                self._seek_active = im.IsItemActive()
+                if changed:
+                    # the user is dragging: scrub immediately
+                    self.ui_seek = value
+                    self.source.seek(value)
+                im.SameLine()
+                im.Text(self._position_text(total))
+            else:
+                im.Text("frame count unavailable")
         im.PopItemWidth()
 
         im.Separator()
-        im.Text(f"FPS {self.fps_ema:5.1f}  (avg {self._avg_fps():.1f})")
+        if self.paused:
+            im.TextColored((1.0, 0.8, 0.25, 1.0), "Paused")
+        elif self.source.is_file and self.source.is_finished:
+            im.TextColored((0.45, 0.9, 0.45, 1.0), "Finished")
+        else:
+            im.Text(f"FPS {self.fps_ema:5.1f}  (avg {self._avg_fps():.1f})")
         im.Text(f"Frames {self.n_frames}   Points {self.cloud_n}")
         im.Text(f"Input: {self.source.kind}:{self.source.value} "
                 f"{self.source.width}x{self.source.height}")
@@ -396,6 +478,71 @@ class DemoApp:
         if self.switch_error:
             im.TextColored((1.0, 0.35, 0.35, 1.0), self.switch_error)
         im.End()
+
+    # -------------------------------------------------------------- playback
+
+    def _toggle_play(self, finished: bool) -> None:
+        if finished:
+            # normal end-of-playback: Play replays from the first frame
+            self.source.seek(0)
+            self.paused = False
+            self.t_prev = None  # no one-off FPS dip from the idle interval
+            self.log("[APP] finished -> replay from frame 0")
+            return
+        self.paused = not self.paused
+        if not self.paused:
+            self.t_prev = None
+        self.log(f"[APP] {'paused' if self.paused else 'resumed'}")
+
+    def _position_text(self, total: int) -> str:
+        # compact form: the slider leaves only a ~190 px lane for this text
+        cur = self.source.position
+        fps = self.source.fps
+        if fps > 0:
+            return (f"{cur}/{total} "
+                    f"({self._mmss(cur / fps)}/{self._mmss(total / fps)})")
+        return f"{cur}/{total}"
+
+    @staticmethod
+    def _mmss(seconds: float) -> str:
+        s = max(0, int(seconds))
+        return f"{s // 60:02d}:{s % 60:02d}"
+
+    def _browse_video(self) -> None:
+        # Open the native file picker; apply the picked video via switch.
+        try:
+            from filepicker import browse_video_file
+        except Exception as exc:
+            self.log(f"[WARN] file picker unavailable: {exc}")
+            self.switch_error = f"File picker unavailable: {exc}"
+            return
+        # Modal on this thread: the nested message loop of the dialog keeps
+        # the window repainting; we touch no GL state while it is open.
+        picked = browse_video_file(initial_dir=self._browse_initial_dir(),
+                                   owner_hwnd=self._polyscope_hwnd(),
+                                   title="Select video file", log=self.log)
+        if not picked:
+            self.log("[APP] browse canceled; source unchanged")
+            return
+        self.ui_path = picked
+        self.switch_source("video", picked)
+
+    def _browse_initial_dir(self):
+        for cand in (self.ui_path, self.video_path):
+            if cand:
+                parent = Path(cand).resolve().parent
+                if parent.is_dir():
+                    return str(parent)
+        default = Path(__file__).resolve().parent.parent / "videos"
+        return str(default) if default.is_dir() else None
+
+    def _polyscope_hwnd(self) -> int:
+        # HWND of the Polyscope window owned by this process (0 when none).
+        try:
+            hwnds = self._enum_polyscope_windows()
+        except Exception:
+            return 0
+        return hwnds[0] if hwnds else 0
 
     # -------------------------------------------------------------- switching
 
@@ -414,6 +561,10 @@ class DemoApp:
         except Exception:
             pass
         self.source = new_source
+        new_source.loop = self.loop  # carry the Loop checkbox over switches
+        self.paused = False
+        self.ui_seek = 0
+        self.t_prev = None
         self.switch_error = ""
         # texture realloc + cloud re-registration happen automatically on the
         # next processed frame via size / point-count checks
@@ -448,6 +599,33 @@ class DemoApp:
     # -------------------------------------------------------------- demo hooks
 
     def _demo_hooks(self):
+        # Pause/seek/resume hooks key off self.ticks (callback invocations),
+        # which keeps advancing while paused -- n_frames could never reach a
+        # "resume at frame N" threshold once frozen.
+        if self.pause_at >= 0 and not self._demo_pause_done \
+                and self.ticks >= self.pause_at:
+            self._demo_pause_done = True
+            self.paused = True
+            self.log(f"[APP] demo pause at tick={self.ticks} "
+                     f"frames={self.n_frames}")
+        if self.seek_at >= 0 and not self._demo_seek_done \
+                and self.ticks >= self.seek_at:
+            self._demo_seek_done = True
+            if self.source.is_file:
+                before = self.source.position
+                ok = self.source.seek(self.seek_to)
+                self.log(f"[APP] demo seek at tick={self.ticks}: "
+                         f"pos {before} -> {self.source.position} (ok={ok})")
+            else:
+                self.log(f"[APP] demo seek skipped at tick={self.ticks}: "
+                         f"source is camera")
+        if self.resume_at >= 0 and not self._demo_resume_done \
+                and self.ticks >= self.resume_at:
+            self._demo_resume_done = True
+            self.paused = False
+            self.t_prev = None
+            self.log(f"[APP] demo resume at tick={self.ticks} "
+                     f"frames={self.n_frames}")
         if self.max_frames > 0 and self.n_frames >= self.max_frames:
             if self.screenshot_path:
                 self._grab_window(self.screenshot_path)
@@ -463,44 +641,25 @@ class DemoApp:
                      "falling back to ps.screenshot (cloud only)")
             ps.screenshot(path, transparent_bg=False, include_UI=False)
             return True
-        user32 = ctypes.windll.user32
-        pid = os.getpid()
+        import ctypes as ct
+        user32 = ct.windll.user32
         rects = []
 
-        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        class RECT(ct.Structure):
+            _fields_ = [("left", ct.c_long), ("top", ct.c_long),
+                        ("right", ct.c_long), ("bottom", ct.c_long)]
 
-        def _enum(hwnd, _lparam):
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
-                return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            if "olyscope" not in buf.value:
-                return True
-            proc_id = ctypes.c_ulong()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
-            if proc_id.value != pid:
-                return True
+        class POINT(ct.Structure):
+            _fields_ = [("x", ct.c_long), ("y", ct.c_long)]
 
-            class RECT(ctypes.Structure):
-                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-
-            class POINT(ctypes.Structure):
-                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
+        for hwnd in self._enum_polyscope_windows():
             rc = RECT()
-            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            user32.GetClientRect(hwnd, ct.byref(rc))
             pt = POINT(rc.left, rc.top)
-            user32.ClientToScreen(hwnd, ctypes.byref(pt))
+            user32.ClientToScreen(hwnd, ct.byref(pt))
             w, h = rc.right - rc.left, rc.bottom - rc.top
             if w > 0 and h > 0:
                 rects.append((w * h, (pt.x, pt.y, pt.x + w, pt.y + h)))
-            return True
-
-        user32.EnumWindows(WNDENUMPROC(_enum), 0)
         if not rects:
             self.log("[WARN] no Polyscope window found for grab; "
                      "falling back to ps.screenshot (cloud only)")
@@ -513,6 +672,35 @@ class DemoApp:
         img.save(out)
         self.log(f"[APP] screenshot saved: {out} ({out.stat().st_size} bytes)")
         return True
+
+    @staticmethod
+    def _enum_polyscope_windows() -> list:
+        """HWNDs of visible top-level Polyscope windows of this process."""
+        import ctypes as ct
+        user32 = ct.windll.user32
+        pid = os.getpid()
+        hwnds = []
+        WNDENUMPROC = ct.WINFUNCTYPE(ct.c_bool, ct.c_void_p, ct.c_void_p)
+
+        def _enum(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ct.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if "olyscope" not in buf.value:
+                return True
+            proc_id = ct.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ct.byref(proc_id))
+            if proc_id.value != pid:
+                return True
+            hwnds.append(hwnd)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum), 0)
+        return hwnds
 
     # -------------------------------------------------------------- helpers
 

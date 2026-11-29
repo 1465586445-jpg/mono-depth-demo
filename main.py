@@ -13,6 +13,11 @@ Automation hooks (environment variables, used by tests/test_app.py):
                        video file -- deterministic and exercises the full
                        release+reopen path; use camera:N to force a camera
                        switch, with automatic fallback to the other kind)
+    DEMO_PAUSE_AT      callback tick at which playback pauses (ticks advance
+                       even while paused, unlike processed-frame counts)
+    DEMO_SEEK_AT       callback tick at which a video seek runs
+    DEMO_SEEK_TO       target frame index for DEMO_SEEK_AT (default 0)
+    DEMO_RESUME_AT     callback tick at which playback resumes
 """
 
 from __future__ import annotations
@@ -92,10 +97,16 @@ def main(argv=None) -> int:
     screenshot = os.environ.get("DEMO_SCREENSHOT", "")
     switch_at = env_int("DEMO_SWITCH_AT", -1)
     switch_target = os.environ.get("DEMO_SWITCH_TARGET", "")
+    pause_at = env_int("DEMO_PAUSE_AT", -1)
+    seek_at = env_int("DEMO_SEEK_AT", -1)
+    seek_to = env_int("DEMO_SEEK_TO", 0)
+    resume_at = env_int("DEMO_RESUME_AT", -1)
     if max_frames > 0:
         log(f"[APP] demo mode: max_frames={max_frames} "
             f"screenshot={screenshot or '-'} switch_at={switch_at} "
-            f"switch_target={switch_target or 'auto'}")
+            f"switch_target={switch_target or 'auto'} "
+            f"pause_at={pause_at} seek_at={seek_at} seek_to={seek_to} "
+            f"resume_at={resume_at}")
 
     app = DemoApp(src, est,
                   fov=args.fov, stride=args.stride, z_max=args.z_max,
@@ -103,7 +114,9 @@ def main(argv=None) -> int:
                   window_height=args.window_height,
                   video_path=args.path, camera_index=args.index,
                   max_frames=max_frames, screenshot_path=screenshot,
-                  switch_at=switch_at, switch_target=switch_target, log=log)
+                  switch_at=switch_at, switch_target=switch_target,
+                  pause_at=pause_at, seek_at=seek_at, seek_to=seek_to,
+                  resume_at=resume_at, log=log)
     return app.run()
 
 

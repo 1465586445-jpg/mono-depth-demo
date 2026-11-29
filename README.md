@@ -9,7 +9,8 @@
 
 - **单目米制深度**：Ultralytics YOLO26m-depth 直接输出与输入帧对齐的 (H, W) float32 米制深度，无需相机标定与尺度恢复
 - **单窗口三区域**：左上伪彩深度图（OpenGL 纹理嵌入 imgui）、左下 Controls 控制面板、右侧 Polyscope 3D 点云画布，同窗口实时刷新
-- **双数据源**：本地视频文件（播完自动循环）/ UVC 摄像头（DirectShow），运行时下拉切换，失败自动回退并显示错误
+- **双数据源**：本地视频文件（播完自动循环）/ UVC 摄像头（DirectShow），运行时下拉切换，失败自动回退并显示错误；`Browse...` 按钮弹 Windows 原生文件选择框选视频
+- **播放控制**：暂停/继续（视频与摄像头通用）、视频进度条拖动 seek、`cur/total` 帧号与时间码显示、Loop 开关（关掉后播完进入 Finished，按 Play 从头重播）
 - **实时彩色点云**：深度 + RGB 针孔反投影，stride 网格采样，固定点数原位更新；鼠标拖动旋转、滚轮缩放
 - **性能**：RTX 5080 Laptop 上 640×480 视频源稳态约 48 FPS（推理 imgsz=768、FP16）
 
@@ -75,11 +76,73 @@ uv pip install numpy opencv-python polyscope==2.6.1 PyOpenGL "ultralytics>=8.4" 
   `UVC camera`，编辑对应的路径 / 摄像头序号后点击 `Apply` 生效。
   切换失败（路径不存在、摄像头打不开等）会自动回退到原数据源，并在面板下方
   以红字显示原因。
+- **本地文件选择**：`Browse...` 弹出 Windows 原生打开文件对话框（ctypes 直调
+  `comdlg32.GetOpenFileNameW`，过滤常见视频格式；tkinter 仅作兜底）。选中后自动填入
+  Path 并立即切换播放；取消则不做任何改动。
+- **播放控制**（Stage 8）：
+  - `Play`/`Pause`：暂停时冻结最后一帧的伪彩图与点云（面板照常刷新，FPS 区域显示
+    `Paused`），视频与摄像头源均可用。
+  - 视频源专属：进度条显示并跟随当前帧位置，拖动即 seek；右侧文本为
+    `当前帧/总帧数 (当前时间/总时长)`；`Loop` 复选框默认开启（播完无缝循环），关闭后
+    播放到末尾进入 `Finished` 状态（正常结束，不算读帧故障），此时按 `Play` 从第 0 帧
+    重新播放。摄像头为实时流，不显示进度条与 Loop。
 - 滑条即时生效，无需重启：
   - `FOV (deg)`：水平视场角（30~120），改变反投影焦距；与真实相机 FOV 接近时点云比例最自然。
   - `Stride`：点云采样步长（2~8）。640×480 输入、stride=4 时约 1.9 万个点。
   - `Depth max (m)`：深度上限（1~30 米）。超过范围的像素在伪彩图中涂黑，点云中驻留原点并涂黑（固定点数更新的需要，视觉上不可见）。
 - 面板底部实时显示：FPS（瞬时值与启动以来平均值）、已处理帧数、当前点数、当前输入源与分辨率。
+
+## 播放完毕接口（预留）
+
+`src/source.py` 的 `Source` 暴露了"播放完毕"事件钩子，供后续功能（如自动连播、
+录制收尾、外部状态机）接入。**当前程序内部尚无消费者**，UI 只读 `is_finished`
+用于显示 `Finished` 状态。
+
+接口契约：
+
+- `loop` 属性默认 `True`（无缝循环，永远不会 finished）；置 `False` 后视频读到
+  EOF 即结束：`read()` 返回 `(False, None)` 且 `is_finished` 置 `True`。
+- `set_on_finished(cb)` 注册回调，每个"完毕回合"**恰好触发一次**，调用形式
+  `cb(source)`；之后继续 `read()` 不会重复触发。
+- 回调在**调用 `read()` 的同一线程**（本应用即主线程，同时持有 GL 上下文）内
+  同步执行，可安全操作 UI/GL 状态；应保持简短，异常会抛回 `read()` 调用方。
+- `seek()` 成功或重新打开源会复位 `is_finished` 并重新武装回调（再次播完会再
+  触发一次）；把 `loop` 重新设回 `True` 也会复位并恢复无缝循环。
+- 摄像头是实时流：无 `frame_count`/`position`（均为 0），`seek()` 安全忽略返回
+  `False`，永不 finished。
+
+方式一：回调注册
+
+```python
+from source import Source
+
+src = Source("video", "videos/clip.mp4")
+src.loop = False
+
+def on_finished(source):
+    print(f"playback finished: {source.value}")
+
+src.set_on_finished(on_finished)   # fires exactly once at EOF
+while True:
+    ok, frame = src.read()         # on_finished runs inside this read()
+    if not ok:
+        break
+```
+
+方式二：轮询 `is_finished`
+
+```python
+src = Source("video", "videos/clip.mp4")
+src.loop = False
+
+while True:
+    ok, frame = src.read()
+    if src.is_finished:            # True from the first EOF read on
+        src.seek(0)                # reset + rearm, replay from the start
+        continue
+    if not ok:
+        break                      # genuine read failure
+```
 
 ## 已知限制
 
@@ -104,6 +167,9 @@ uv pip install numpy opencv-python polyscope==2.6.1 PyOpenGL "ultralytics>=8.4" 
 | `tests/test_depth.py` | 深度推理：bus.jpg 伪彩 PNG 输出、200 帧吞吐 ≥ 25 FPS、固定范围着色确定性；若测试视频缺失会自动生成 720p 合成片段 | `.venv\Scripts\python.exe tests\test_depth.py` |
 | `tests/test_pointcloud.py` | 点云反投影：针孔几何单测（不依赖模型）、bus.jpg 点云数值断言、PLY 导出、Polyscope 截图目检（设 `PC_KEEP_OPEN=1` 可保持窗口打开人工检查） | `.venv\Scripts\python.exe tests\test_pointcloud.py` |
 | `tests/test_app.py` | 整体验收：子进程启动 main.py 跑 300 帧、第 150 帧执行运行时数据源切换、退出时平均 FPS ≥ 25、窗口截图 > 50 KiB、无 Python traceback | `.venv\Scripts\python.exe tests\test_app.py` |
+| `tests/test_playback.py` | Stage 8 源级：seek(75) 后位置/内容校验、loop=False 读完 150 帧后 is_finished + 回调恰好一次、seek(0) 复位重播、loop=True 行为不变、摄像头无 seek | `.venv\Scripts\python.exe tests\test_playback.py` |
+| `tests/test_playback_app.py` | Stage 8 应用级：DEMO_PAUSE_AT/SEEK_AT/RESUME_AT 钩子模拟暂停（帧数冻结）与 seek（帧号跳变 100→75）、Controls 截图（Browse/播放控制/进度条可见） | `.venv\Scripts\python.exe tests\test_playback_app.py` |
+| `tests/test_filepicker.py` | Stage 8 文件选择框静态测试：OPENFILENAMEW 结构字段、过滤器串、Flags（不弹真实对话框） | `.venv\Scripts\python.exe tests\test_filepicker.py` |
 
 测试产物（伪彩 PNG、点云截图 / PLY、窗口截图）写入 `tests/output/`（已被 gitignore）。
 
@@ -116,7 +182,8 @@ E:\23G-Omin&EiA
 ├── README.md
 ├── PLAN.md                 # 分阶段实施计划与验收记录（含 Stage 5 实测修正附录）
 ├── src/
-│   ├── source.py           # 数据源抽象：视频文件（循环）/ UVC 摄像头（CAP_DSHOW）
+│   ├── source.py           # 数据源抽象：视频文件（循环/seek/finished 钩子）/ UVC 摄像头（CAP_DSHOW）
+│   ├── filepicker.py       # Windows 原生文件选择框（ctypes + comdlg32，tkinter 兜底）
 │   ├── depth.py            # YOLO26m-depth 推理 + 固定范围伪彩着色
 │   ├── pointcloud.py       # 深度 + RGB 针孔反投影 -> 彩色点云（含 PLY 导出）
 │   └── ui.py               # Polyscope + imgui 单窗口 UI（面板 / GL 纹理 / 运行时切换）
@@ -126,6 +193,9 @@ E:\23G-Omin&EiA
 │   ├── test_depth.py       # Stage 3 深度推理验收
 │   ├── test_pointcloud.py  # Stage 4 点云验收
 │   ├── test_app.py         # Stage 5 整体验收
+│   ├── test_playback.py    # Stage 8 播放控制源级验收
+│   ├── test_playback_app.py# Stage 8 播放控制应用级验收
+│   ├── test_filepicker.py  # Stage 8 文件选择框静态验收
 │   ├── assets/             # 测试图片（bus.jpg）
 │   └── output/             # 测试产物（gitignore）
 ├── models/                 # yolo26m-depth.pt（首次运行自动下载；gitignore）
