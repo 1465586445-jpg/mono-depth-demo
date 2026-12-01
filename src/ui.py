@@ -87,12 +87,24 @@ Stage 9 revisions (modern Chinese UI + larger fonts):
     panel keeps PANEL_FLAGS unchanged (the image is contain-fitted and can
     never overflow).
 
+Capture-complete capsule (reserved action):
+  * The Controls panel ends with a full-width capsule labelled 数据采集完成.
+    It is drawn as a superellipse polygon (exponent 4) instead of ImGui's
+    AddRectFilled, so its corners have continuous curvature rather than
+    circular arcs; the click target is a regular InvisibleButton.
+  * The action itself is an integration point only:
+    DemoApp.set_on_capture_complete(cb) registers the consumer, invoked as
+    cb(app) on the imgui callback thread. With no handler registered a click
+    just logs a placeholder line -- no capture / export logic exists yet.
+
 Public interface:
     DemoApp(source, estimator, **config)  ->  run() -> int (exit code)
+    set_on_capture_complete(cb)  -> register the capsule action (reserved)
 """
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -122,6 +134,12 @@ UI_FONT_SIZE = 21.0    # px, body text (comfortably readable at 1080p)
 ACCENT = (0.231, 0.510, 0.965, 1.00)         # #3b82f6
 ACCENT_HOVER = (0.380, 0.608, 1.000, 1.00)   # lighter blue for hover
 ACCENT_ACTIVE = (0.173, 0.420, 0.850, 1.00)  # darker blue for press
+# Capture-complete capsule: superellipse exponent > 2 keeps the curvature
+# continuous where the corners meet the straight edges (a circular arc would
+# jump from 0 to 1/r), giving the "squircle" capsule look.
+CAPSULE_EXPONENT = 4.0
+CAPSULE_SEGMENTS = 12      # polygon samples per corner arc
+CAPSULE_HEIGHT = 46.0      # px, matches the enlarged Play button
 INITIAL_CAM_POS = (1.2, 0.65, -0.9)    # oblique initial view ...
 INITIAL_CAM_TARGET = (0.0, 0.0, 1.5)   # ... looking into the +z cloud volume
 # imgui window flags: NoResize | NoScrollbar | NoScrollWithMouse | NoCollapse.
@@ -220,6 +238,64 @@ def _configure_imgui_style() -> None:
     c[im.ImGuiCol_NavCursor] = ACCENT
 
 
+def _capsule_outline(x0, y0, x1, y1, radius, exponent=CAPSULE_EXPONENT,
+                     segments=CAPSULE_SEGMENTS):
+    """Closed superellipse-rounded rectangle outline (screen coords, clockwise).
+
+    ImGui's built-in rounding uses circular arcs, so curvature jumps from 0
+    on the straight edges to 1/r on the arc. Sampling |dx|^n + |dy|^n = r^n
+    with n > 2 keeps curvature at 0 where the corner meets the edge
+    (continuous curvature, the "squircle" look). With radius = height / 2 the
+    four corners meet mid-height and the outline becomes a capsule.
+    """
+    r = min(float(radius), (x1 - x0) / 2.0, (y1 - y0) / 2.0)
+    if r <= 0.0:
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    inv = 2.0 / float(exponent)
+    pts = [(x0 + r, y0)]
+    # (corner-box centre, direction signs, reverse sampling), clockwise.
+    corners = (
+        (x1 - r, y0 + r, 1.0, -1.0, True),    # top-right
+        (x1 - r, y1 - r, 1.0, 1.0, False),    # bottom-right
+        (x0 + r, y1 - r, -1.0, 1.0, True),    # bottom-left
+        (x0 + r, y0 + r, -1.0, -1.0, False),  # top-left
+    )
+    for cx, cy, sx, sy, reverse in corners:
+        for i in range(1, segments + 1):
+            f = i / segments
+            ang = (math.pi / 2.0) * ((1.0 - f) if reverse else f)
+            dx = r * math.cos(ang) ** inv
+            dy = r * math.sin(ang) ** inv
+            pts.append((cx + sx * dx, cy + sy * dy))
+    return pts
+
+
+def _capsule_button(label, width, height):
+    """Full-width capsule button with continuous-curvature corners.
+
+    Interaction goes through an InvisibleButton; the visible shape is a
+    filled superellipse polygon, not ImGui's circular AddRectFilled. Returns
+    True on the frame the button is clicked.
+    """
+    x, y = im.GetCursorScreenPos()
+    clicked = im.InvisibleButton(f"##capsule-{label}", (width, height))
+    hovered = im.IsItemHovered()
+    active = im.IsItemActive()
+    fill = ACCENT_ACTIVE if active else (ACCENT_HOVER if hovered else ACCENT)
+    dl = im.GetWindowDrawList()
+    pts = _capsule_outline(x, y, x + width, y + height, height / 2.0)
+    # Per-point path calls: passing the (N, 2) array straight to
+    # AddConvexPolyFilled drew a spurious giant triangle through the panel.
+    dl.PathClear()
+    for px, py in pts:
+        dl.PathLineTo((px, py))
+    dl.PathFillConvex(im.GetColorU32(fill))
+    tw, th = im.CalcTextSize(label)
+    dl.AddText((x + (width - tw) / 2.0, y + (height - th) / 2.0),
+               im.GetColorU32((1.0, 1.0, 1.0, 1.0)), label)
+    return clicked
+
+
 class _DepthTexture:
     """GL texture mirroring the latest colorized depth frame (RGB uint8)."""
 
@@ -313,6 +389,8 @@ class DemoApp:
         self.ui_combo = 0 if source.kind == "video" else 1
         self.ui_path = str(video_path)
         self.ui_camidx = int(camera_index)
+        # reserved: consumer of the 数据采集完成 capsule (set_on_capture_complete)
+        self._capture_complete_cb = None
 
     # ------------------------------------------------------------------ run
 
@@ -525,6 +603,9 @@ class DemoApp:
         im.SetNextWindowPos((margin, p2_y), 1)
         im.SetNextWindowSize((outer_w, p2_h), 1)
         im.Begin("参数调整##Controls", CONTROLS_PANEL_FLAGS)
+        # Scroll only the controls; the capsule stays pinned as a footer so it
+        # is visible without scrolling (21 px font overflows the panel).
+        im.BeginChild("##controls_body", (0.0, -(CAPSULE_HEIGHT + 8.0)))
         im.PushItemWidth(-190)
 
         # ==== 数据源 ====
@@ -611,6 +692,12 @@ class DemoApp:
                            f"帧读取失败（连续 {self.read_fail_streak} 次）")
         if self.switch_error:
             im.TextColored((1.0, 0.35, 0.35, 1.0), self.switch_error)
+        im.EndChild()
+
+        # ==== 采集完成（动作胶囊，后端接口预留）====
+        btn_w = float(im.GetContentRegionAvail()[0])
+        if _capsule_button("数据采集完成", btn_w, CAPSULE_HEIGHT):
+            self._emit_capture_complete()
         im.End()
 
     # -------------------------------------------------------------- playback
@@ -641,6 +728,30 @@ class DemoApp:
     def _mmss(seconds: float) -> str:
         s = max(0, int(seconds))
         return f"{s // 60:02d}:{s % 60:02d}"
+
+    # ------------------------------------------------ capture-complete action
+
+    def set_on_capture_complete(self, cb) -> None:
+        """Reserved integration point for the 数据采集完成 capsule.
+
+        Registers the consumer invoked as ``cb(app)`` when the capsule is
+        pressed; ``None`` clears it. The demo itself registers nothing yet:
+        without a handler a click only logs a placeholder line. The callback
+        runs synchronously on the imgui callback thread (the main thread that
+        owns the GL context), so it may touch UI / GL state; keep it short.
+        Exceptions propagate into the guarded per-frame callback and are
+        logged there.
+        """
+        if cb is not None and not callable(cb):
+            raise TypeError("capture-complete handler must be callable or None")
+        self._capture_complete_cb = cb
+
+    def _emit_capture_complete(self) -> None:
+        cb = self._capture_complete_cb
+        if cb is None:
+            self.log("[APP] capture complete requested (reserved: no handler)")
+            return
+        cb(self)
 
     def _browse_video(self) -> None:
         # Open the native file picker; apply the picked video via switch.
