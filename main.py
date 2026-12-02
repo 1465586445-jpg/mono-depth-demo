@@ -18,6 +18,8 @@ Automation hooks (environment variables, used by tests/test_app.py):
     DEMO_SEEK_AT       callback tick at which a video seek runs
     DEMO_SEEK_TO       target frame index for DEMO_SEEK_AT (default 0)
     DEMO_RESUME_AT     callback tick at which playback resumes
+    DEMO_MODEL_AT      callback tick at which the STL model point cloud is shown
+    DEMO_MODEL_EXIT_AT callback tick at which the live point cloud is restored
 """
 
 from __future__ import annotations
@@ -101,12 +103,15 @@ def main(argv=None) -> int:
     seek_at = env_int("DEMO_SEEK_AT", -1)
     seek_to = env_int("DEMO_SEEK_TO", 0)
     resume_at = env_int("DEMO_RESUME_AT", -1)
+    model_at = env_int("DEMO_MODEL_AT", -1)
+    model_exit_at = env_int("DEMO_MODEL_EXIT_AT", -1)
     if max_frames > 0:
         log(f"[APP] demo mode: max_frames={max_frames} "
             f"screenshot={screenshot or '-'} switch_at={switch_at} "
             f"switch_target={switch_target or 'auto'} "
             f"pause_at={pause_at} seek_at={seek_at} seek_to={seek_to} "
-            f"resume_at={resume_at}")
+            f"resume_at={resume_at} model_at={model_at} "
+            f"model_exit_at={model_exit_at}")
 
     app = DemoApp(src, est,
                   fov=args.fov, stride=args.stride, z_max=args.z_max,
@@ -116,7 +121,8 @@ def main(argv=None) -> int:
                   max_frames=max_frames, screenshot_path=screenshot,
                   switch_at=switch_at, switch_target=switch_target,
                   pause_at=pause_at, seek_at=seek_at, seek_to=seek_to,
-                  resume_at=resume_at, log=log)
+                  resume_at=resume_at, model_at=model_at,
+                  model_exit_at=model_exit_at, log=log)
     return app.run()
 
 

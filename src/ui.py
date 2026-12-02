@@ -87,19 +87,19 @@ Stage 9 revisions (modern Chinese UI + larger fonts):
     panel keeps PANEL_FLAGS unchanged (the image is contain-fitted and can
     never overflow).
 
-Capture-complete capsule (reserved action):
+Capture-complete capsule:
   * The Controls panel ends with a full-width capsule labelled 数据采集完成.
     It is drawn as a superellipse polygon (exponent 4) instead of ImGui's
     AddRectFilled, so its corners have continuous curvature rather than
     circular arcs; the click target is a regular InvisibleButton.
-  * The action itself is an integration point only:
-    DemoApp.set_on_capture_complete(cb) registers the consumer, invoked as
-    cb(app) on the imgui callback thread. With no handler registered a click
-    just logs a placeholder line -- no capture / export logic exists yet.
+  * The default action pauses the live pipeline and switches the right-hand
+    Polyscope canvas to a sampled point cloud of the STL horse-head model.
+    Pressing the capsule again restores the live point cloud and the previous
+    playback state. DemoApp.set_on_capture_complete(cb) can override this action.
 
 Public interface:
     DemoApp(source, estimator, **config)  ->  run() -> int (exit code)
-    set_on_capture_complete(cb)  -> register the capsule action (reserved)
+    set_on_capture_complete(cb)  -> override the capsule action
 """
 
 from __future__ import annotations
@@ -118,9 +118,14 @@ import polyscope.imgui as im
 from OpenGL import GL
 
 from pointcloud import backproject
+from stl_model import DEFAULT_STL_PATH, sample_stl_points
 
 CLOUD_NAME = "cloud"
+MODEL_CLOUD_NAME = "stl_model"
 POINT_RADIUS = 0.0015  # meters, absolute (small RViz-like points)
+MODEL_POINT_RADIUS = 0.0035
+MODEL_POINT_COUNT = 120_000
+MODEL_TARGET_SIZE = 3.0
 Z_MIN = 0.1            # nearer points are treated as invalid
 SOURCE_ITEMS = ["视频文件", "摄像头"]  # combo labels (UI only; logs stay EN)
 LOG_EVERY = 30         # frames between [APP] frame=... log lines
@@ -338,9 +343,10 @@ class DemoApp:
 
     def __init__(self, source, estimator, *, fov=60.0, stride=4, z_max=10.0,
                  window_width=1600, window_height=900,
-                 video_path="", camera_index=0,
+                 video_path="", camera_index=0, model_path="",
                  max_frames=0, screenshot_path="", switch_at=-1, switch_target="",
                  pause_at=-1, seek_at=-1, seek_to=0, resume_at=-1,
+                 model_at=-1, model_exit_at=-1,
                  log=_default_log):
         self.source = source              # src.source.Source, already open
         self.est = estimator              # src.depth.DepthEstimator, model loaded
@@ -351,6 +357,7 @@ class DemoApp:
         self.window_height = int(window_height)
         self.video_path = video_path
         self.camera_index = int(camera_index)
+        self.model_path = model_path or str(DEFAULT_STL_PATH)
         self.max_frames = int(max_frames)
         self.screenshot_path = screenshot_path
         self.switch_at = int(switch_at)
@@ -359,11 +366,22 @@ class DemoApp:
         self.seek_at = int(seek_at)
         self.seek_to = int(seek_to)
         self.resume_at = int(resume_at)
+        self.model_at = int(model_at)
+        self.model_exit_at = int(model_exit_at)
         self.log = log
 
         # runtime state
         self.cloud = None
         self.cloud_n = 0
+        self.view_mode = "live"
+        self.model_cloud = None
+        self.model_n = 0
+        self._model_center = None
+        self._model_radius = 0.0
+        self._model_error = ""
+        self._paused_before_model = False
+        self._model_enter_tick = None
+        self._model_exit_tick = None
         self.n_frames = 0
         self.t_start = None
         self.t_prev = None
@@ -379,6 +397,8 @@ class DemoApp:
         self._demo_pause_done = False
         self._demo_seek_done = False
         self._demo_resume_done = False
+        self._demo_model_done = False
+        self._demo_model_exit_done = False
         self._cb_error_count = 0
         self.tex = _DepthTexture(self.log)
         self.auto_range = True       # color range from per-frame percentiles
@@ -389,7 +409,6 @@ class DemoApp:
         self.ui_combo = 0 if source.kind == "video" else 1
         self.ui_path = str(video_path)
         self.ui_camidx = int(camera_index)
-        # reserved: consumer of the 数据采集完成 capsule (set_on_capture_complete)
         self._capture_complete_cb = None
 
     # ------------------------------------------------------------------ run
@@ -446,7 +465,7 @@ class DemoApp:
         # A finished (non-looping) video is a NORMAL end state: stop reading
         # and never count it into read_fail_streak -- it is not a failure.
         finished = self.source.is_file and self.source.is_finished
-        if not self.paused and not finished:
+        if self.view_mode == "live" and not self.paused and not finished:
             ok, frame = self.source.read()
             if ok and frame is not None:
                 self.read_fail_streak = 0
@@ -676,17 +695,22 @@ class DemoApp:
 
         # ==== 状态 ====
         im.SeparatorText("状态")
-        if self.paused:
+        if self.view_mode == "model":
+            im.TextColored((0.38, 0.65, 1.0, 1.0), "模型点云模式")
+        elif self.paused:
             im.TextColored((1.0, 0.8, 0.25, 1.0), "已暂停")
         elif self.source.is_file and self.source.is_finished:
             im.TextColored((0.45, 0.9, 0.45, 1.0), "播放完毕")
         else:
             im.Text(f"帧率 {self.fps_ema:5.1f}（平均 {self._avg_fps():.1f}）")
-        im.Text(f"帧数 {self.n_frames}   点数 {self.cloud_n}")
+        display_points = self.model_n if self.view_mode == "model" else self.cloud_n
+        im.Text(f"帧数 {self.n_frames}   点数 {display_points}")
         im.Text(f"输入：{self.source.kind}:{self.source.value} "
                 f"{self.source.width}x{self.source.height}")
         range_mode = "自动 2/98%" if self.auto_range else "固定"
         im.Text(f"色域范围 {self.vmin_eff:.2f}-{self.vmax_eff:.2f} m（{range_mode}）")
+        if self._model_error:
+            im.TextColored((1.0, 0.35, 0.35, 1.0), self._model_error)
         if self.read_fail_streak > 0:
             im.TextColored((1.0, 0.6, 0.2, 1.0),
                            f"帧读取失败（连续 {self.read_fail_streak} 次）")
@@ -694,15 +718,19 @@ class DemoApp:
             im.TextColored((1.0, 0.35, 0.35, 1.0), self.switch_error)
         im.EndChild()
 
-        # ==== 采集完成（动作胶囊，后端接口预留）====
+        # ==== 采集完成 / 模型点云切换 ====
         btn_w = float(im.GetContentRegionAvail()[0])
-        if _capsule_button("数据采集完成", btn_w, CAPSULE_HEIGHT):
+        capsule_label = "返回实时点云" if self.view_mode == "model" else "数据采集完成"
+        if _capsule_button(capsule_label, btn_w, CAPSULE_HEIGHT):
             self._emit_capture_complete()
         im.End()
 
     # -------------------------------------------------------------- playback
 
     def _toggle_play(self, finished: bool) -> None:
+        if self.view_mode == "model":
+            self._show_live_view()
+            return
         if finished:
             # normal end-of-playback: Play replays from the first frame
             self.source.seek(0)
@@ -732,16 +760,7 @@ class DemoApp:
     # ------------------------------------------------ capture-complete action
 
     def set_on_capture_complete(self, cb) -> None:
-        """Reserved integration point for the 数据采集完成 capsule.
-
-        Registers the consumer invoked as ``cb(app)`` when the capsule is
-        pressed; ``None`` clears it. The demo itself registers nothing yet:
-        without a handler a click only logs a placeholder line. The callback
-        runs synchronously on the imgui callback thread (the main thread that
-        owns the GL context), so it may touch UI / GL state; keep it short.
-        Exceptions propagate into the guarded per-frame callback and are
-        logged there.
-        """
+        """Override the capsule action with ``cb(app)``; ``None`` restores it."""
         if cb is not None and not callable(cb):
             raise TypeError("capture-complete handler must be callable or None")
         self._capture_complete_cb = cb
@@ -749,9 +768,78 @@ class DemoApp:
     def _emit_capture_complete(self) -> None:
         cb = self._capture_complete_cb
         if cb is None:
-            self.log("[APP] capture complete requested (reserved: no handler)")
+            self.toggle_model_view()
             return
         cb(self)
+
+    def toggle_model_view(self) -> bool:
+        """Switch between the live depth cloud and the sampled STL cloud."""
+        if self.view_mode == "model":
+            return self._show_live_view()
+        return self._show_model_view()
+
+    def _show_model_view(self) -> bool:
+        if self.model_cloud is None:
+            self.log("[APP] loading STL model point cloud...")
+            try:
+                points, colors = sample_stl_points(
+                    self.model_path,
+                    point_count=MODEL_POINT_COUNT,
+                    target_size=MODEL_TARGET_SIZE,
+                )
+                self.model_cloud = ps.register_point_cloud(MODEL_CLOUD_NAME, points)
+                self.model_cloud.add_color_quantity("colors", colors, enabled=True)
+                self.model_cloud.set_point_render_mode("sphere")
+                self.model_cloud.set_material("flat")
+                self.model_cloud.set_radius(MODEL_POINT_RADIUS, relative=False)
+            except Exception as exc:
+                self._model_error = f"模型加载失败：{exc}"
+                self.log(f"[ERROR] failed to load STL model: {type(exc).__name__}: {exc}")
+                return False
+
+            self.model_n = int(points.shape[0])
+            self._model_center = points.mean(axis=0)
+            self._model_radius = float(
+                np.linalg.norm(points - self._model_center, axis=1).max()
+            )
+            self._model_error = ""
+            self.log(f"[APP] model point cloud registered: n={self.model_n} "
+                     f"path={self.model_path} render_mode=sphere "
+                     f"radius={MODEL_POINT_RADIUS}")
+
+        if self.cloud is not None:
+            self.cloud.set_enabled(False)
+        self.model_cloud.set_enabled(True)
+        self._paused_before_model = self.paused
+        self.paused = True
+        self.view_mode = "model"
+        self._model_enter_tick = self.ticks
+        self._model_exit_tick = None
+        self.t_prev = None
+
+        direction = np.array([1.2, 0.65, -0.9], dtype=np.float64)
+        direction /= np.linalg.norm(direction)
+        distance = max(self._model_radius * 2.4, 1.0)
+        camera_pos = self._model_center + direction * distance
+        ps.look_at(camera_pos, self._model_center)
+        self.log("[APP] model view active: live pipeline paused")
+        return True
+
+    def _show_live_view(self) -> bool:
+        if self.view_mode != "model":
+            return False
+        if self.model_cloud is not None:
+            self.model_cloud.set_enabled(False)
+        if self.cloud is not None:
+            self.cloud.set_enabled(True)
+        self.view_mode = "live"
+        self.paused = self._paused_before_model
+        self._model_enter_tick = None
+        self._model_exit_tick = self.ticks
+        self.t_prev = None
+        ps.look_at(INITIAL_CAM_POS, INITIAL_CAM_TARGET)
+        self.log("[APP] live view restored")
+        return True
 
     def _browse_video(self) -> None:
         # Open the native file picker; apply the picked video via switch.
@@ -793,6 +881,8 @@ class DemoApp:
 
     def switch_source(self, kind, value) -> bool:
         """Release the old source and open a new one; roll back on failure."""
+        if self.view_mode == "model":
+            self._show_live_view()
         old = self.source
         self.log(f"[APP] switch requested: {old.kind}:{old.value} -> {kind}:{value}")
         try:
@@ -871,7 +961,21 @@ class DemoApp:
             self.t_prev = None
             self.log(f"[APP] demo resume at tick={self.ticks} "
                      f"frames={self.n_frames}")
+        if self.model_at >= 0 and not self._demo_model_done \
+                and self.ticks >= self.model_at:
+            self._demo_model_done = True
+            self.toggle_model_view()
+        if self.model_exit_at >= 0 and not self._demo_model_exit_done \
+                and self.ticks >= self.model_exit_at:
+            self._demo_model_exit_done = True
+            self._show_live_view()
         if self.max_frames > 0 and self.n_frames >= self.max_frames:
+            if self.view_mode == "model" and self._model_enter_tick is not None \
+                    and self.ticks - self._model_enter_tick < 5:
+                return
+            if self.view_mode == "live" and self._model_exit_tick is not None \
+                    and self.ticks - self._model_exit_tick < 5:
+                return
             if self.screenshot_path:
                 self._grab_window(self.screenshot_path)
             ps.unshow()
@@ -904,13 +1008,15 @@ class DemoApp:
             user32.ClientToScreen(hwnd, ct.byref(pt))
             w, h = rc.right - rc.left, rc.bottom - rc.top
             if w > 0 and h > 0:
-                rects.append((w * h, (pt.x, pt.y, pt.x + w, pt.y + h)))
+                rects.append((w * h, hwnd, (pt.x, pt.y, pt.x + w, pt.y + h)))
         if not rects:
             self.log("[WARN] no Polyscope window found for grab; "
                      "falling back to ps.screenshot (cloud only)")
             ps.screenshot(path, transparent_bg=False, include_UI=False)
             return True
-        bbox = max(rects)[1]
+        _, hwnd, bbox = max(rects)
+        user32.ShowWindow(hwnd, 9)
+        user32.SetForegroundWindow(hwnd)
         img = ImageGrab.grab(bbox=bbox)
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
